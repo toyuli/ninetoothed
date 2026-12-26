@@ -231,12 +231,14 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         specs=compilation.kernel.tensors,
         device_types=runtime_device_types(compilation),
         binding_overrides=meta_values,
-        prepare_invocation=_triton_prepare_invocation(function, kernel),
+        prepare_invocation=_triton_prepare_invocation(
+            function, kernel, static_bake=True
+        ),
         validate_bindings=validate_bindings,
     )
 
 
-def _triton_prepare_invocation(function, kernel):
+def _triton_prepare_invocation(function, kernel, *, static_bake=False):
     from ninetoothed.compiler.runtime import _is_cacheable_runtime_literal
 
     if kernel is None:
@@ -467,7 +469,12 @@ def _triton_prepare_invocation(function, kernel):
 
         return plan
 
-    return prepare_static
+    # Static bake is opt-in for candidate wrappers owned by the tuned launch
+    # path.  On Iluvatar it consistently saves ~10% on tuned pointwise ``_out``
+    # kernels and ~10% on addmm, but single-candidate kernels can regress
+    # (measured: layer_norm 105.9 -> 113.0 us), so those keep the original
+    # per-call preparation path unchanged.
+    return prepare_static if static_bake else prepare
 
 
 def _runtime_alias_signature(abi, public):
