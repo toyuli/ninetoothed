@@ -646,14 +646,21 @@ def _tuned_runtime_launch(
             return result
 
         if selected is None and not alias_signature:
-            # Steady state: AutoTuner.__call__ would validate the arguments,
-            # rebuild the same key and dispatch the cached raw candidate, after
-            # which this wrapper prepares and invokes it again.  The outer
-            # contract has already been validated and `key` is identical, so
-            # reuse only an *already-selected* candidate and fall through to the
-            # single prepare+invoke path below.  Cold keys, alias calls and
-            # tuning failures keep the original branches unchanged.
-            selected = tuner.peek_best(key)
+            # Steady state bypass is allowed only when the already-selected
+            # candidate has a metadata-guarded static prepared template that
+            # hits for this call.  Returning that hit avoids both the duplicate
+            # raw dispatch and rebuilding runtime guards/binding plans.  If the
+            # candidate is unsupported or its guard misses, keep the original
+            # AutoTuner path below (raw dispatch, then cache preparation) so
+            # dynamic kernels such as addbmm/affine_grid do not regress.
+            peeked = tuner.peek_best(key)
+            if peeked is not None:
+                try_static = getattr(peeked, "_ninetoothed_try_static", None)
+                if try_static is not None:
+                    hit = try_static(args, kwargs)
+                    if hit is not _STATIC_MISS:
+                        record(peeked)
+                        return hit
 
         if selected is None:
             result = tuner(*args, **kwargs)
