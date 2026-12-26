@@ -50,6 +50,17 @@ class AutoTuner:
 
         self._best_func = {}
 
+    def peek_best(self, arg_key):
+        """Return the already-selected candidate for ``arg_key`` without launching.
+
+        The tuned runtime wrapper already validates its call contract and builds
+        the same argument key.  On steady-state calls it can reuse that cached
+        selection through its existing prepared-launch path instead of invoking
+        this tuner again (which would validate and dispatch the raw candidate a
+        second time).  Never selects or benchmarks a new candidate.
+        """
+        return self._best_func.get(arg_key)
+
     def __call__(self, *args, **kwargs):
         if self._validator is not None:
             self._validator(args, kwargs)
