@@ -237,7 +237,10 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
 
 
 def _triton_prepare_invocation(function, kernel):
-    from ninetoothed.compiler.runtime import _is_cacheable_runtime_literal
+    from ninetoothed.compiler.runtime import (
+        _is_cacheable_runtime_literal,
+        _runtime_literal_key,
+    )
 
     if kernel is None:
         return None
@@ -439,19 +442,39 @@ def _triton_prepare_invocation(function, kernel):
         if static_values is None or call_sources is None:
             return None
 
-        # Tensor slots in `static_values` are None, so record their observable
-        # structure here too: the dry run sees the resolved (flattened) views.
-        tensor_shape = tuple(
-            (
-                type(value),
-                tuple(value.shape),
-                value.dtype,
+        # Tensor slots in `static_values` are None, so record their full
+        # observable structure here too: the dry run sees the resolved
+        # (flattened) views and direct invocation must match by layout.
+        # Static literals use typed representation-aware keys so e.g. True and
+        # 1, or 1 and 1.0, cannot reuse one another's baked plan.  Any metadata
+        # that cannot be inspected safely disables baking for this call.
+        try:
+            resolved = []
+            for value in values:
+                shape = getattr(value, "shape", None)
+                dtype = getattr(value, "dtype", None)
+                if shape is not None and dtype is not None:
+                    stride = getattr(value, "stride", None)
+                    stride = tuple(stride()) if callable(stride) else None
+                    resolved.append(
+                        (
+                            type(value),
+                            tuple(shape),
+                            stride,
+                            dtype,
+                            getattr(value, "device", None),
+                        )
+                    )
+                else:
+                    resolved.append((type(value), _runtime_literal_key(value)))
+
+            static_key = tuple(
+                (type(value), _runtime_literal_key(value)) for value in static_values
             )
-            if hasattr(value, "shape") and hasattr(value, "dtype")
-            else value
-            for value in values
-        )
-        return (len(values), static_values, call_sources, tensor_shape)
+        except Exception:  # noqa: BLE001
+            return None
+
+        return (len(values), static_key, call_sources, tuple(resolved))
 
     def prepare_static(values, static_values=None, call_sources=None):
         shape = _bake_shape(values, static_values, call_sources)
