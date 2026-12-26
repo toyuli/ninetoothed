@@ -713,7 +713,9 @@ def _tuned_runtime_launch(
 
             return result
 
-        if selected is None and not alias_signature:
+        peek_best = getattr(tuner, "peek_best", None)
+
+        if selected is None and not alias_signature and callable(peek_best):
             # Steady state: AutoTuner.__call__ would validate the arguments,
             # rebuild the same key and dispatch the cached raw candidate, after
             # which this wrapper prepares and invokes it again.  The outer
