@@ -237,7 +237,10 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
 
 
 def _triton_prepare_invocation(function, kernel):
-    from ninetoothed.compiler.runtime import _is_cacheable_runtime_literal
+    from ninetoothed.compiler.runtime import (
+        _is_cacheable_runtime_literal,
+        _runtime_literal_key,
+    )
 
     if kernel is None:
         return None
@@ -420,26 +423,58 @@ def _triton_prepare_invocation(function, kernel):
         return InvocationPlan(direct_call, False)
 
     # ---- Static call-shape baking ------------------------------------------
-    # `prepare` above is a dry run of the generated launch wrapper followed by a
-    # fresh code generation of the invocation function.  Both are pure functions
-    # of the *static call shape*:
+    # `prepare` above dry-runs the launch wrapper and builds a direct invocation
+    # from the shapes/metadata observed by that dry run.  Both are pure functions
+    # of the resolved call structure:
     #   * how many resolved values the binding plan produced,
-    #   * the static literal values bound to the kernel arguments (sizes, strides,
-    #     compile-time metas - tensor slots are None),
-    #   * which public argument each tensor value came from (positional / keyword).
-    # A kernel called repeatedly on one fixed shape (a warmup/repeat benchmark
-    # loop) reproduces that shape on every call, yet the dry run and the
-    # `compile()` of the invocation source were redone each time.  Bake the plan
-    # once for the first shape seen and reuse it only while the shape stays
-    # identical; any other shape re-bakes from scratch, and a failed bake is
-    # never remembered (so the un-baked behaviour, including `None`, is intact).
+    #   * the *typed* static literal values bound to kernel arguments (tensor
+    #     slots are a None sentinel),
+    #   * which public argument each tensor came from (positional / keyword),
+    #   * the observable structure of every resolved value: dtype/device/shape/
+    #     stride (or exact type plus typed literal) for scalar slots.
+    # A fixed-shape call therefore does not need to repeat the dry run/source
+    # compilation on every invocation.  The key is deliberately conservative:
+    # any metadata change re-bakes, non-cacheable/uninspectable values disable
+    # baking for that call, and a failed bake (`None`) is never remembered, so
+    # the original prepare path remains intact for every other shape.
     baked = {"shape": None, "plan": None}
 
-    def prepare_static(values, static_values=None, call_sources=None):
-        shape = None
+    def _bake_key(values, static_values, call_sources):
+        if static_values is None or call_sources is None:
+            return None
 
-        if static_values is not None and call_sources is not None:
-            shape = (len(values), static_values, call_sources)
+        resolved = []
+
+        try:
+            for value in values:
+                shape = getattr(value, "shape", None)
+                dtype = getattr(value, "dtype", None)
+
+                if shape is not None and dtype is not None:
+                    stride = getattr(value, "stride", None)
+                    stride = tuple(stride()) if callable(stride) else None
+                    resolved.append(
+                        (
+                            type(value),
+                            tuple(shape),
+                            stride,
+                            dtype,
+                            getattr(value, "device", None),
+                        )
+                    )
+                else:
+                    resolved.append((type(value), _runtime_literal_key(value)))
+
+            static_key = tuple(
+                (type(value), _runtime_literal_key(value)) for value in static_values
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+        return (len(values), static_key, call_sources, tuple(resolved))
+
+    def prepare_static(values, static_values=None, call_sources=None):
+        shape = _bake_key(values, static_values, call_sources)
 
         if shape is not None and shape == baked["shape"]:
             return baked["plan"]
