@@ -642,6 +642,16 @@ def _tuned_runtime_launch(
 
             return result
 
+        if selected is None and not alias_signature:
+            # Steady state: AutoTuner.__call__ would validate the arguments,
+            # rebuild the same key and dispatch the cached raw candidate, after
+            # which this wrapper prepares and invokes it again.  The outer
+            # contract has already been validated and `key` is identical, so
+            # reuse only an *already-selected* candidate and fall through to the
+            # single prepare+invoke path below.  Cold keys, alias calls and
+            # tuning failures keep the original branches unchanged.
+            selected = tuner.peek_best(key)
+
         if selected is None:
             result = tuner(*args, **kwargs)
             selected = tuner._best_func[key]
