@@ -1276,6 +1276,69 @@ def test_tuned_selected_path_uses_static_template_after_first_prepared(
     assert handle._selected_tuning_candidate == {"id": "first"}
 
 
+def test_tuned_steady_bypass_requires_a_static_template_hit():
+    """Unsupported tuned candidates must keep the original raw-dispatch path.
+
+    Regression evidence on Iluvatar: bypassing AutoTuner for every cached
+    candidate slowed addbmm (0.90x) and some non-static kernels.  ``peek_best``
+    alone is therefore not enough; the bypass is allowed only when the selected
+    candidate's guarded static template actually hits.
+    """
+    abi = _x_out_abi()
+    compilation = types.SimpleNamespace(
+        launch_abi=abi,
+        kernel=types.SimpleNamespace(tensors=()),
+    )
+    raw_calls = []
+
+    def plain(name):
+        def candidate(x, out):
+            raw_calls.append((name, x, out))
+
+        return candidate
+
+    first = plain("first")
+    second = plain("second")
+    tuner = _FakeTuner(
+        (first, second),
+        lambda args, kwargs: triton_materializer._triton_specialization_key(
+            compilation,
+            args,
+            kwargs,
+        ),
+        selected_index=0,
+    )
+    handle = types.SimpleNamespace(_selected_tuning_candidate=None)
+    launch = triton_materializer._tuned_runtime_launch(
+        tuner,
+        {first: {"id": "first"}, second: {"id": "second"}},
+        handle,
+        compilation,
+    )
+    first_x, first_out = _contiguous_pair()
+    second_x, second_out = _contiguous_pair()
+
+    assert launch(first_x, first_out) is None
+    assert tuner.calls == 1
+    assert [name for name, _x, _out in raw_calls] == ["first", "second", "first"]
+    assert not hasattr(first, "_ninetoothed_try_static")
+
+    # A cached selection without any static-template hit must not bypass the
+    # tuner's original raw-dispatch behaviour.
+    assert launch(second_x, second_out) is None
+    assert tuner.calls == 2
+    assert [name for name, _x, _out in raw_calls] == [
+        "first",
+        "second",
+        "first",
+        "first",
+        "second",
+        "first",
+    ]
+    assert raw_calls[-1][1] is second_x
+    assert raw_calls[-1][2] is second_out
+
+
 @pytest.mark.parametrize(
     "candidates",
     (
