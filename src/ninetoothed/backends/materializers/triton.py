@@ -419,7 +419,40 @@ def _triton_prepare_invocation(function, kernel):
 
         return InvocationPlan(direct_call, False)
 
-    return prepare
+    # ---- Static call-shape baking ------------------------------------------
+    # `prepare` above is a dry run of the generated launch wrapper followed by a
+    # fresh code generation of the invocation function.  Both are pure functions
+    # of the *static call shape*:
+    #   * how many resolved values the binding plan produced,
+    #   * the static literal values bound to the kernel arguments (sizes, strides,
+    #     compile-time metas - tensor slots are None),
+    #   * which public argument each tensor value came from (positional / keyword).
+    # A kernel called repeatedly on one fixed shape (a warmup/repeat benchmark
+    # loop) reproduces that shape on every call, yet the dry run and the
+    # `compile()` of the invocation source were redone each time.  Bake the plan
+    # once for the first shape seen and reuse it only while the shape stays
+    # identical; any other shape re-bakes from scratch, and a failed bake is
+    # never remembered (so the un-baked behaviour, including `None`, is intact).
+    baked = {"shape": None, "plan": None}
+
+    def prepare_static(values, static_values=None, call_sources=None):
+        shape = None
+
+        if static_values is not None and call_sources is not None:
+            shape = (len(values), static_values, call_sources)
+
+        if shape is not None and shape == baked["shape"]:
+            return baked["plan"]
+
+        plan = prepare(values, static_values, call_sources)
+
+        if shape is not None and plan is not None:
+            baked["shape"] = shape
+            baked["plan"] = plan
+
+        return plan
+
+    return prepare_static
 
 
 def _runtime_alias_signature(abi, public):
