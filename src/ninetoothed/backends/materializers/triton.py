@@ -186,6 +186,7 @@ def _materialize(compilation):
                 device_types=runtime_device_types(compilation),
                 prepare_invocation=_triton_prepare_invocation(launch, kernel),
                 validate_bindings=validate_bindings,
+                static_template=True,
             )
         )
 
@@ -233,6 +234,7 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         binding_overrides=meta_values,
         prepare_invocation=_triton_prepare_invocation(function, kernel),
         validate_bindings=validate_bindings,
+        static_template=True,
     )
 
 
@@ -569,6 +571,7 @@ def _tuned_runtime_launch(
     validate_bindings=None,
 ):
     from ninetoothed.compiler.runtime import (
+        _STATIC_MISS,
         _arm_prepared_runtime_launch,
         _empty_launch,
         _first_output,
@@ -738,6 +741,20 @@ def _tuned_runtime_launch(
             remember_best_effort(identity, selection_key, selected, prepared)
 
             return result
+
+        # The outer public contract, tuning key and alias signature above
+        # already selected this candidate for the current call.  Reuse its
+        # prepared static invocation only when the opt-in metadata guard
+        # matches; otherwise keep the prepare/invoke/remember path below.
+        try_static = getattr(selected, "_ninetoothed_try_static", None)
+
+        if try_static is not None:
+            hit = try_static(args, kwargs)
+
+            if hit is not _STATIC_MISS:
+                record(selected)
+
+                return hit
 
         try:
             prepared = selected._ninetoothed_prepare(args, kwargs, public=public)
