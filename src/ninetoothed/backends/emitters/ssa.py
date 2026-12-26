@@ -1235,6 +1235,94 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
         _emit_value(result.name, ctx)
 
 
+_MATERIALIZABLE_VECTOR_PREFIXES = ("arith.", "cmp.", "math.", "select.", "tensor.cast")
+
+
+def _depends_on_scheduled_reduction(name: str, ctx: _EmitContext) -> bool:
+    pending = [name]
+    seen: set[str] = set()
+
+    while pending:
+        current = pending.pop()
+
+        if current in seen:
+            continue
+
+        seen.add(current)
+
+        if current in ctx.scheduled_reductions:
+            return True
+
+        operation = ctx.operations.get(current)
+
+        if operation is not None and operation.opcode.startswith("reduce."):
+            continue
+
+        if operation is not None:
+            pending.extend(operation.operands)
+
+    return False
+
+
+def _can_materialize_scheduled_reduction_operand(
+    name: str, ctx: _EmitContext
+) -> bool:
+    """Allow let-binding only for plain elementwise expression trees.
+
+    Direct tensor arguments and broadcast/expanded views keep the original
+    inline element path: their pointer and mask spelling is covered by golden
+    tests and is not interchangeable for every layout.  Reduction results
+    broadcast through a view (e.g. ``mean[:, None]``) are still safe to consume.
+    """
+
+    operation = ctx.operations.get(name)
+
+    if operation is None or not operation.opcode.startswith(
+        _MATERIALIZABLE_VECTOR_PREFIXES
+    ):
+        return False
+
+    pending = [name]
+    seen: set[str] = set()
+
+    while pending:
+        current = pending.pop()
+
+        if current in seen:
+            continue
+
+        seen.add(current)
+        producer = ctx.operations.get(current)
+
+        if producer is None:
+            info = ctx.tensor_infos.get(current)
+
+            if info is None:
+                # Compile-time scalar / scalar symbol: ordinary value lookup.
+                continue
+
+            layout = tuple(info.attrs.get("layout_operations") or ())
+
+            if any(step != "tile" for step in layout):
+                return False
+
+            continue
+
+        if producer.opcode.startswith("reduce."):
+            # A previous scheduled reduction is already in ctx.memo.
+            continue
+
+        if producer.opcode == "tensor.view":
+            if not _depends_on_scheduled_reduction(current, ctx):
+                return False
+        elif not producer.opcode.startswith(_MATERIALIZABLE_VECTOR_PREFIXES):
+            return False
+
+        pending.extend(producer.operands)
+
+    return True
+
+
 def _emit_value(name: str, ctx: _EmitContext) -> str:
     if name in ctx.tensor_buffers:
         return _emit_element(name, _current_coords(_value_axes(name, ctx), ctx), ctx)
@@ -1297,9 +1385,15 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
         if ctx.vector_program and name in ctx.scheduled_reductions:
             operator = op.opcode[len("reduce.") :]
             operand_axes = _value_axes(op.operands[0], ctx)
-            operand = _emit_element(
-                op.operands[0], _current_coords(operand_axes, ctx), ctx
-            )
+            if _can_materialize_scheduled_reduction_operand(op.operands[0], ctx):
+                # Bind the reduction input once so later reductions and the
+                # final store reuse it.  Pure let-binding: arithmetic and
+                # reduction order are unchanged.
+                operand = _emit_value(op.operands[0], ctx)
+            else:
+                operand = _emit_element(
+                    op.operands[0], _current_coords(operand_axes, ctx), ctx
+                )
 
             result_type = ssa.Type(
                 kind="scalar",
