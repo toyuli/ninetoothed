@@ -973,6 +973,217 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
     )
 
 
+_STATIC_TEMPLATE_CACHE_SIZE = 4
+_STATIC_MISS = object()
+_STATIC_LITERAL_TYPES = frozenset({bool, int, float, complex, str, bytes, type(None)})
+_STATIC_BINDING_KINDS = frozenset(
+    {"tensor", "shape", "stride", "meta", "scalar", "constexpr"}
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _StaticInvocationTemplate:
+    """A bounded, metadata-guarded prepared launch for one static call shape.
+
+    The template deliberately stores no user tensor and no object id.  ``tensors``
+    and ``literals`` are the complete per-position guard; ``alias_groups`` is the
+    canonical first-occurrence pattern of the tensor positions.
+    """
+
+    prepared: Any
+    nargs: int
+    tensor_type: type
+    tensors: tuple[tuple[int, tuple, tuple, Any, Any, int], ...]
+    tensor_indices: tuple[int, ...]
+    literals: tuple[tuple[int, type, Any], ...]
+    empty_indices: tuple[int, ...]
+    alias_groups: tuple[int, ...]
+    signature: tuple
+
+
+def _is_static_literal(value) -> bool:
+    value_type = type(value)
+
+    if value_type not in _STATIC_LITERAL_TYPES:
+        return False
+
+    if value_type is float or value_type is complex:
+        # NaN never equals itself: always fall back to the authoritative path.
+        return value == value
+
+    return True
+
+
+def _build_static_invocation_template(
+    prepared,
+    abi,
+    args,
+    kwargs,
+    *,
+    low_level,
+    validate_bindings,
+):
+    """Build a guarded template for ``prepared``, or return ``None``.
+
+    This is a conservative whitelist for Triton JIT static direct invocation
+    plans.  Anything outside it keeps the original prepare/invoke path.
+    """
+
+    if low_level is not True or validate_bindings is not None:
+        return None
+
+    if prepared.empty:
+        return None
+
+    invocation_plan = prepared.invocation_plan
+
+    if invocation_plan is None or (
+        getattr(invocation_plan, "requires_values", True) is not False
+    ):
+        return None
+
+    if abi.named_layout is not None or abi.symbol_constraints:
+        return None
+
+    if kwargs or len(args) != len(abi.public_args):
+        return None
+
+    public_args = tuple(abi.public_args)
+    positions = {name: index for index, name in enumerate(public_args)}
+
+    if len(positions) != len(public_args):
+        return None
+
+    import torch
+
+    tensor_type = getattr(torch, "Tensor", None)
+
+    if not isinstance(tensor_type, type):
+        return None
+
+    tensor_index_set = set()
+    literal_indices = {}
+    shape_stride_indices = set()
+
+    for binding in abi.kernel_args:
+        kind = binding.kind
+
+        if kind not in _STATIC_BINDING_KINDS:
+            return None
+
+        index = positions.get(binding.source)
+
+        if kind == "tensor":
+            if index is None or type(args[index]) is not tensor_type:
+                return None
+
+            tensor_index_set.add(index)
+        elif kind in {"shape", "stride"}:
+            if index is None:
+                return None
+
+            shape_stride_indices.add(index)
+        elif kind in {"scalar", "constexpr"}:
+            if index is None or not _is_static_literal(args[index]):
+                return None
+
+            value = args[index]
+            literal_indices[index] = (type(value), _runtime_literal_key(value))
+        else:  # meta
+            if index is not None:
+                if not _is_static_literal(args[index]):
+                    return None
+
+                value = args[index]
+                literal_indices[index] = (type(value), _runtime_literal_key(value))
+
+    if not shape_stride_indices.issubset(tensor_index_set):
+        return None
+
+    if not tensor_index_set.isdisjoint(literal_indices):
+        return None
+
+    # Every positional argument must be covered by exactly one guard class so
+    # that a template hit can never bypass validation of a changed argument.
+    if len(tensor_index_set) + len(literal_indices) != len(public_args):
+        return None
+
+    from ninetoothed.backends.materializers.triton import _runtime_alias_signature
+
+    public = {name: args[index] for index, name in enumerate(public_args)}
+
+    if _runtime_alias_signature(abi, public):
+        return None
+
+    tensor_indices = tuple(sorted(tensor_index_set))
+    tensors = []
+    alias_groups = []
+    first_occurrence = {}
+
+    for index in tensor_indices:
+        value = args[index]
+        identity = id(value)
+        group = first_occurrence.get(identity)
+
+        if group is None:
+            group = len(first_occurrence)
+            first_occurrence[identity] = group
+
+        alias_groups.append(group)
+        tensors.append(
+            (
+                index,
+                tuple(value.shape),
+                tuple(value.stride()),
+                value.dtype,
+                value.device,
+                value.storage_offset(),
+            )
+        )
+
+    literals = tuple(
+        (index, value_type, key)
+        for index, (value_type, key) in sorted(literal_indices.items())
+    )
+    empty_names = abi.outputs or tuple(
+        binding.source
+        for binding in abi.kernel_args
+        if binding.kind in {"tensor", "jagged_values", "jagged_offsets"}
+        and binding.source is not None
+    )
+    empty_index_set = set()
+
+    for name in empty_names:
+        index = positions.get(name)
+
+        if index is not None and index in tensor_index_set:
+            empty_index_set.add(index)
+
+    tensors = tuple(tensors)
+    empty_indices = tuple(sorted(empty_index_set))
+    alias_groups = tuple(alias_groups)
+    signature = (
+        len(public_args),
+        tensor_type,
+        tensors,
+        literals,
+        empty_indices,
+        alias_groups,
+    )
+
+    return _StaticInvocationTemplate(
+        prepared=prepared,
+        nargs=len(public_args),
+        tensor_type=tensor_type,
+        tensors=tensors,
+        tensor_indices=tensor_indices,
+        literals=literals,
+        empty_indices=empty_indices,
+        alias_groups=alias_groups,
+        signature=signature,
+    )
+
+
 def _verified_runtime_launch(launch):
     active_identity = None
     active = None
@@ -1008,7 +1219,15 @@ def _verified_runtime_launch(launch):
 
         return prepared
 
+    try_static = getattr(launch, "_ninetoothed_try_static", None)
+
     def verified(*args, **kwargs):
+        if try_static is not None:
+            hit = try_static(args, kwargs)
+
+            if hit is not _STATIC_MISS:
+                return hit
+
         active_snapshot = active
         active_identity_snapshot = active_identity
         call_key = (
@@ -1068,6 +1287,7 @@ def _verified_runtime_launch(launch):
 
     verified._ninetoothed_prepare = launch._ninetoothed_prepare
     verified._ninetoothed_invoke_prepared = launch._ninetoothed_invoke_prepared
+    verified._ninetoothed_try_static = try_static
 
     return verified
 
@@ -1115,8 +1335,130 @@ def _runtime_wrapper(
     binding_overrides=None,
     prepare_invocation=None,
     validate_bindings=None,
+    static_template: bool = False,
 ):
     overrides = dict(binding_overrides or {})
+    static_templates = ()
+
+    def install_static(prepared, args, kwargs):
+        nonlocal static_templates
+
+        try:
+            template = _build_static_invocation_template(
+                prepared,
+                abi,
+                args,
+                kwargs,
+                low_level=low_level,
+                validate_bindings=validate_bindings,
+            )
+        except Exception:  # noqa: BLE001
+            return
+
+        if template is None:
+            return
+
+        templates = static_templates
+
+        for existing in templates:
+            if existing.signature == template.signature:
+                # Refresh the entry and keep its already-prepared launch.
+                static_templates = tuple(
+                    item for item in templates if item is not existing
+                ) + (existing,)
+
+                return
+
+        static_templates = (*templates, template)[-_STATIC_TEMPLATE_CACHE_SIZE:]
+
+    def try_static(args, kwargs):
+        nonlocal static_templates
+        templates = static_templates
+
+        if not templates or kwargs:
+            return _STATIC_MISS
+
+        selected = None
+
+        try:
+            for template in reversed(templates):
+                if len(args) != template.nargs:
+                    continue
+
+                first = {}
+                groups = []
+
+                for index in template.tensor_indices:
+                    identity = id(args[index])
+                    group = first.get(identity)
+
+                    if group is None:
+                        group = len(first)
+                        first[identity] = group
+
+                    groups.append(group)
+
+                if tuple(groups) != template.alias_groups:
+                    continue
+
+                plain_tensor = template.tensor_type
+                matched = True
+
+                for index, shape, stride, dtype, device, offset in template.tensors:
+                    value = args[index]
+
+                    if (
+                        type(value) is not plain_tensor
+                        or value.shape != shape
+                        or value.stride() != stride
+                        or value.dtype is not dtype
+                        or value.device != device
+                        or value.storage_offset() != offset
+                    ):
+                        matched = False
+
+                        break
+
+                if not matched:
+                    continue
+
+                for index, value_type, key in template.literals:
+                    value = args[index]
+
+                    if (
+                        type(value) is not value_type
+                        or _runtime_literal_key(value) != key
+                    ):
+                        matched = False
+
+                        break
+
+                if not matched:
+                    continue
+
+                if template.empty_indices and any(
+                    args[index].numel() == 0 for index in template.empty_indices
+                ):
+                    continue
+
+                selected = template
+
+                break
+        except Exception:  # noqa: BLE001
+            # The guard never raises: unknown metadata falls back to the
+            # authoritative slow path, which reports the original error.
+            return _STATIC_MISS
+
+        if selected is None:
+            return _STATIC_MISS
+
+        if selected is not templates[-1]:
+            # Refresh the hit entry so the bound is a least-recently-used cache.
+            static_templates = tuple(
+                item for item in templates if item is not selected
+            ) + (selected,)
+
+        return selected.prepared.invoker(selected.prepared, args, kwargs)
 
     def prepare(args, kwargs, *, public=None):
         if public is None:
@@ -1181,7 +1523,7 @@ def _runtime_wrapper(
         )
         owner_refs = _runtime_owner_refs(args, kwargs, binding_plan)
 
-        return _PreparedRuntimeLaunch(
+        prepared = _PreparedRuntimeLaunch(
             guard=_VerifiedRuntimeCall.from_call(abi, args, kwargs),
             binding_plan=binding_plan,
             owner_refs=owner_refs,
@@ -1189,6 +1531,11 @@ def _runtime_wrapper(
             invocation_plan=invocation_plan,
             invoker=invoke,
         )
+
+        if static_template:
+            install_static(prepared, args, kwargs)
+
+        return prepared
 
     def invoke(prepared, args, kwargs):
         if prepared.empty:
@@ -1262,6 +1609,7 @@ def _runtime_wrapper(
 
     launch._ninetoothed_prepare = prepare
     launch._ninetoothed_invoke_prepared = invoke
+    launch._ninetoothed_try_static = try_static if static_template else None
 
     return launch
 
