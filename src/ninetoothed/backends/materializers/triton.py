@@ -155,7 +155,18 @@ def _materialize(compilation):
     candidates = tuple(compilation.launch_plan.tuning_candidates)
     validate_bindings = _runtime_binding_validator(compilation)
     candidate_launches = tuple(
-        _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
+        # Experimental safety valve: only the single-candidate verified path
+        # may install static prepared templates.  AutoTuned multi-candidate
+        # wrappers stay on the proven T1 path (including the risky fused GEMM
+        # family that is never eligible here).
+        _candidate_launch(
+            compilation,
+            launch,
+            kernel,
+            candidate,
+            validate_bindings,
+            static_template=(len(candidates) == 1),
+        )
         for candidate in candidates
     )
     tuner = None
@@ -207,7 +218,15 @@ def _materialize(compilation):
     return handle
 
 
-def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
+def _candidate_launch(
+    compilation,
+    launch,
+    kernel,
+    candidate,
+    validate_bindings,
+    *,
+    static_template=False,
+):
     from ninetoothed.compiler.runtime import _runtime_wrapper
 
     bindings = {binding.name: binding for binding in compilation.launch_abi.kernel_args}
@@ -234,7 +253,7 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         binding_overrides=meta_values,
         prepare_invocation=_triton_prepare_invocation(function, kernel),
         validate_bindings=validate_bindings,
-        static_template=True,
+        static_template=static_template,
     )
 
 
