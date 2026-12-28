@@ -1460,3 +1460,144 @@ def test_triton_single_candidate_fresh_output_skips_prepare_and_promotes_persist
     assert prepare_count == 2
 
 
+def test_triton_fast_preprocessor_bypasses_public_values_and_falls_back_safely(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(auto_tuner, "_AUTO_TUNING_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(
+        triton_materializer, "runtime_device_types", lambda _comp: ("cpu", "cuda")
+    )
+    launched_warps = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launched_warps.append((grid, kwargs.get("num_warps")))
+
+            return launch
+
+    kernel = FakeKernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated_launch(
+        value,
+        output,
+        size,
+        _ninetoothed_num_warps=4,
+        _ninetoothed_num_stages=1,
+    ):
+        _prepared_test_kernel[(size,)](
+            value,
+            output,
+            size,
+            num_warps=_ninetoothed_num_warps,
+            num_stages=_ninetoothed_num_stages,
+        )
+        return output
+
+    abi = LaunchABI(
+        public_args=("value", "output"),
+        kernel_args=(
+            LaunchBinding(name="value", kind="tensor", source="value", access="read"),
+            LaunchBinding(
+                name="output", kind="tensor", source="output", access="write"
+            ),
+            LaunchBinding(name="size", kind="shape", source="value", dim=0),
+        ),
+        outputs=("output",),
+    )
+    specs = tuple(
+        SimpleNamespace(
+            name=name,
+            ndim=1,
+            dtype="float32",
+            attrs={"source_ndim": 1, "source_dtype": "float32", "source_shape": ("n",)},
+        )
+        for name in ("value", "output")
+    )
+    compilation = SimpleNamespace(
+        launch_abi=abi,
+        kernel=SimpleNamespace(tensors=specs),
+    )
+    candidates = (
+        {"id": "w4", "num_warps": 4, "num_stages": 1, "meta_parameters": {}},
+        {"id": "w8", "num_warps": 8, "num_stages": 1, "meta_parameters": {}},
+    )
+    cand_launches = tuple(
+        triton_materializer._candidate_launch(
+            compilation, generated_launch, kernel, cand, None
+        )
+        for cand in candidates
+    )
+
+    class TestTritonTuner(auto_tuner.AutoTuner):
+        @staticmethod
+        def _make_arg_key(args, kwargs):
+            return triton_materializer._triton_specialization_key(
+                compilation, args, kwargs
+            )
+
+    tuner = TestTritonTuner(
+        cand_launches,
+        ("w4", "w8"),
+        benchmark=lambda fn, a, kw: 2.0 if fn is cand_launches[0] else 1.0,
+        cache_namespace="fast_pre_test",
+    )
+    public_calls = 0
+    orig_public = runtime._public_values
+
+    def counted_public(*a, **kw):
+        nonlocal public_calls
+        public_calls += 1
+        return orig_public(*a, **kw)
+
+    monkeypatch.setattr(runtime, "_public_values", counted_public)
+    handle = SimpleNamespace(_selected_tuning_candidate=None)
+    fast_pre = triton_materializer._build_fast_triton_preprocessor(
+        compilation, check_alias=True, need_public_dict=False
+    )
+    assert fast_pre is not None
+    launch = triton_materializer._tuned_runtime_launch(
+        tuner,
+        dict(zip(cand_launches, candidates)),
+        handle,
+        compilation,
+        fast_preprocessor=fast_pre,
+    )
+
+    x = torch.arange(16, dtype=torch.float32)
+    out0 = torch.empty_like(x)
+    assert launch(x, out0) is out0
+    del out0
+    gc.collect()
+
+    public_calls = 0
+    launched_warps.clear()
+
+    # Fresh disposable output hits fast_preprocessor with 0 _public_values calls
+    for _ in range(4):
+        fresh = torch.empty_like(x)
+        assert launch(x, fresh) is fresh
+        del fresh
+    assert public_calls == 0
+    assert [w for _, w in launched_warps] == [8, 8, 8, 8]
+
+    # Overlapping storage views fall back to alias-safe first candidate (warps=4)
+    launched_warps.clear()
+    buf = torch.zeros(17, dtype=torch.float32)
+    assert launch(buf[:-1], buf[1:]) is not None
+    assert [w for _, w in launched_warps] == [4]
+    assert public_calls >= 1
+
+    # Empty launch and dtype/rank errors fall back to authoritative validation
+    launched_warps.clear()
+    empty_x = torch.empty(0, dtype=torch.float32)
+    empty_o = torch.empty(0, dtype=torch.float32)
+    assert launch(empty_x, empty_o) is empty_o
+    assert launched_warps == []
+
+    with pytest.raises(TypeError, match="dtype"):
+        launch(x, torch.empty(16, dtype=torch.int32))
+
+
+

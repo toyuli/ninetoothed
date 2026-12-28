@@ -181,6 +181,11 @@ def _materialize(compilation):
             candidate_launches[0],
             compilation,
             validate_bindings,
+            fast_preprocessor=_build_fast_triton_preprocessor(
+                compilation,
+                check_alias=False,
+                need_public_dict=(validate_bindings is not None),
+            ),
         )
     else:
         plain_launch = _attach_direct_dispatch(
@@ -202,6 +207,11 @@ def _materialize(compilation):
             plain_launch,
             compilation,
             validate_bindings,
+            fast_preprocessor=_build_fast_triton_preprocessor(
+                compilation,
+                check_alias=False,
+                need_public_dict=(validate_bindings is not None),
+            ),
         )
 
     handle = Handle(compilation, kernel, wrapped, source)
@@ -216,6 +226,11 @@ def _materialize(compilation):
             handle,
             compilation,
             validate_bindings,
+            fast_preprocessor=_build_fast_triton_preprocessor(
+                compilation,
+                check_alias=True,
+                need_public_dict=(validate_bindings is not None),
+            ),
         )
 
     return handle
@@ -223,6 +238,9 @@ def _materialize(compilation):
 
 _DIRECT_PLAN_CACHE_SIZE = 8
 _DIRECT_PLAN_MISS = object()
+_FAST_LITERAL_SCALAR_TYPES = frozenset(
+    {bool, int, float, complex, str, bytes, type(None)}
+)
 
 
 def _has_nan_runtime_scalar(args, kwargs):
@@ -246,8 +264,271 @@ def _plain_tensor_weakrefs(args, kwargs):
     return tuple(refs)
 
 
+def _build_fast_triton_preprocessor(
+    compilation,
+    *,
+    check_alias: bool,
+    need_public_dict: bool,
+):
+    """Pre-compile positional plain-tensor validation, alias check, and key lookup.
+
+    Returns ``None`` when the ABI uses named layouts, symbol constraints, jagged
+    bindings, or read-write self-aliasing.  At call time, any non-positional call,
+    non-plain tensor, 0-d tensor scalar, empty tensor, storage overlap, or
+    contract mismatch returns ``None`` so the authoritative slow path runs
+    unchanged and raises its exact exception.
+    """
+    from ninetoothed.compiler.runtime import _runtime_literal_key
+
+    abi = compilation.launch_abi
+    specs = tuple(getattr(compilation.kernel, "tensors", ()) or ())
+
+    if abi.named_layout is not None or abi.symbol_constraints:
+        return None
+
+    if any("named_layout" in (getattr(spec, "attrs", None) or {}) for spec in specs):
+        return None
+
+    if any(binding.kind.startswith("jagged_") for binding in abi.kernel_args):
+        return None
+
+    public_args = tuple(abi.public_args)
+    n_public = len(public_args)
+    pos_by_name = {name: idx for idx, name in enumerate(public_args)}
+
+    if len(pos_by_name) != n_public:
+        return None
+
+    try:
+        import torch
+    except ImportError:
+        return None
+
+    torch_tensor_type = getattr(torch, "Tensor", None)
+
+    if not isinstance(torch_tensor_type, type):
+        return None
+
+    dtype_map = {}
+    for dt_name in (
+        "float16",
+        "bfloat16",
+        "float32",
+        "float64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "bool",
+        "float8_e4m3fn",
+        "float8_e5m2",
+    ):
+        dt_obj = getattr(torch, dt_name, None)
+        if dt_obj is not None:
+            dtype_map[dt_name] = dt_obj
+
+    spec_by_name = {spec.name: spec for spec in specs}
+    if any(name not in pos_by_name for name in spec_by_name):
+        return None
+
+    memory_sources = {
+        binding.source
+        for binding in abi.kernel_args
+        if binding.kind in {"tensor", "jagged_values", "jagged_offsets"}
+    }
+    allowed_devices = frozenset(
+        str(dt).lower() for dt in runtime_device_types(compilation)
+    )
+
+    tensor_rules = []
+    scalar_positions = []
+
+    for idx, name in enumerate(public_args):
+        spec = spec_by_name.get(name)
+        if spec is None:
+            scalar_positions.append(idx)
+            continue
+
+        attrs = getattr(spec, "attrs", None) or {}
+        source_ndim = int(attrs.get("source_ndim", spec.ndim))
+
+        if source_ndim == 0 and name not in memory_sources:
+            scalar_positions.append(idx)
+            continue
+
+        static_dims = []
+        for axis, expected_dim in enumerate(attrs.get("source_shape", ())):
+            try:
+                static_dims.append((axis, int(expected_dim)))
+            except (TypeError, ValueError):
+                continue
+
+        source_dtype = attrs.get("source_dtype", spec.dtype)
+        expected_torch_dt = None
+        if source_dtype is not None:
+            canon = normalize_dtype(str(source_dtype))
+            expected_torch_dt = dtype_map.get(canon)
+            if expected_torch_dt is None:
+                return None
+
+        tensor_rules.append(
+            (idx, source_ndim, tuple(static_dims), expected_torch_dt)
+        )
+
+    tensor_pos_set = {rule[0] for rule in tensor_rules}
+    empty_names = abi.outputs or tuple(
+        binding.source
+        for binding in abi.kernel_args
+        if binding.kind in {"tensor", "jagged_values", "jagged_offsets"}
+        and binding.source is not None
+    )
+    empty_tensor_positions = tuple(
+        dict.fromkeys(
+            pos_by_name[name]
+            for name in empty_names
+            if name in pos_by_name and pos_by_name[name] in tensor_pos_set
+        )
+    )
+    if any(
+        name in pos_by_name and pos_by_name[name] not in tensor_pos_set
+        for name in empty_names
+    ):
+        return None
+
+    writer_positions = ()
+    reader_positions = ()
+
+    if check_alias:
+        output_names = set(abi.outputs)
+        phys_access = {}
+        for binding in abi.kernel_args:
+            if binding.source not in pos_by_name or binding.kind not in {
+                "tensor",
+                "scalar",
+                "constexpr",
+            }:
+                continue
+            if binding.kind in {"scalar", "constexpr"}:
+                if pos_by_name[binding.source] in tensor_pos_set:
+                    return None
+                continue
+            acc = binding.access or (
+                "read_write" if binding.source in output_names else "read"
+            )
+            prev = phys_access.get(binding.source)
+            if prev is not None and prev != acc:
+                acc = "read_write"
+            phys_access[binding.source] = acc
+
+        if any(acc == "read_write" for acc in phys_access.values()):
+            return None
+
+        writer_positions = tuple(
+            pos_by_name[name]
+            for name, acc in phys_access.items()
+            if acc == "write"
+        )
+        reader_positions = tuple(
+            pos_by_name[name]
+            for name, acc in phys_access.items()
+            if acc == "read"
+        )
+
+    tensor_rules = tuple(tensor_rules)
+    scalar_positions = tuple(scalar_positions)
+    key_cache = {}
+
+    def _span(tensor):
+        ptr = tensor.data_ptr()
+        if tensor.is_contiguous():
+            return ptr, ptr + tensor.numel() * tensor.element_size()
+        _, lo, hi = tensor_memory_span(tensor)
+        if lo is None or hi is None:
+            return None
+        return lo, hi
+
+    def preprocess(args, kwargs):
+        if kwargs or len(args) != n_public:
+            return None
+
+        expected_dev = None
+        key_parts = [None] * n_public
+
+        for idx, expected_ndim, static_dims, expected_dt in tensor_rules:
+            val = args[idx]
+            if type(val) is not torch_tensor_type:
+                return None
+            shape = val.shape
+            if len(shape) != expected_ndim:
+                return None
+            if static_dims:
+                for axis, exp_dim in static_dims:
+                    if shape[axis] != exp_dim:
+                        return None
+            dt = val.dtype
+            if expected_dt is not None and dt is not expected_dt:
+                return None
+            dev = val.device
+            if dev.type not in allowed_devices:
+                return None
+            if expected_dev is None:
+                expected_dev = dev
+            elif dev != expected_dev:
+                return None
+            key_parts[idx] = (shape, val.stride(), dt, dev)
+
+        for idx in empty_tensor_positions:
+            if args[idx].numel() == 0:
+                return None
+
+        for idx in scalar_positions:
+            val = args[idx]
+            val_type = type(val)
+            if val_type not in _FAST_LITERAL_SCALAR_TYPES:
+                return None
+            if val_type is float and val != val:
+                return None
+            if val_type is complex and (val.real != val.real or val.imag != val.imag):
+                return None
+            key_parts[idx] = (val_type, _runtime_literal_key(val))
+
+        if writer_positions and reader_positions:
+            for w_idx in writer_positions:
+                w = args[w_idx]
+                w_span = _span(w)
+                if w_span is None:
+                    return None
+                w_lo, w_hi = w_span
+                for r_idx in reader_positions:
+                    r = args[r_idx]
+                    if r is w:
+                        return None
+                    r_span = _span(r)
+                    if r_span is None:
+                        return None
+                    if w_lo < r_span[1] and r_span[0] < w_hi:
+                        return None
+
+        fast_tuple = tuple(key_parts)
+        str_key = key_cache.get(fast_tuple)
+        if str_key is None:
+            str_key = _triton_specialization_key(compilation, args, kwargs)
+            if len(key_cache) >= _DIRECT_PLAN_CACHE_SIZE:
+                key_cache.pop(next(iter(key_cache)))
+            key_cache[fast_tuple] = str_key
+
+        public = dict(zip(public_args, args)) if need_public_dict else None
+        return str_key, public
+
+    return preprocess
+
+
 def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
-    from ninetoothed.compiler.runtime import _first_output
+    from ninetoothed.compiler.runtime import _first_output, _first_output_from_call
 
     direct_eligible = abi.named_layout is None and not any(
         binding.kind.startswith("jagged_") for binding in abi.kernel_args
@@ -308,7 +589,9 @@ def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
 
         if result is not None and not abi.outputs:
             return result
-        return _first_output(abi, public)
+        if public is not None:
+            return _first_output(abi, public)
+        return _first_output_from_call(abi, args, kwargs)
 
     wrapped._ninetoothed_has_direct = lambda: bool(direct_plans)
     wrapped._ninetoothed_record_direct = record_direct
@@ -317,7 +600,13 @@ def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
     return wrapped
 
 
-def _single_triton_runtime_launch(launch, compilation, validate_bindings=None):
+def _single_triton_runtime_launch(
+    launch,
+    compilation,
+    validate_bindings=None,
+    *,
+    fast_preprocessor=None,
+):
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
         _empty_launch,
@@ -438,6 +727,20 @@ def _single_triton_runtime_launch(launch, compilation, validate_bindings=None):
             and has_direct()
             and not is_live_repeat
         ):
+            fast_res = (
+                fast_preprocessor(args, kwargs)
+                if fast_preprocessor is not None
+                else None
+            )
+            if fast_res is not None:
+                key, fast_public = fast_res
+                plan_key = (key, len(args), ())
+                hit = try_direct(plan_key, args, kwargs, fast_public)
+                if hit is not _DIRECT_PLAN_MISS:
+                    last_unprepared_identity = raw_identity
+                    last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
+                    return hit
+
             public = _public_values(
                 compilation.launch_abi,
                 args,
@@ -859,6 +1162,8 @@ def _tuned_runtime_launch(
     handle,
     compilation,
     validate_bindings=None,
+    *,
+    fast_preprocessor=None,
 ):
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
@@ -950,6 +1255,37 @@ def _tuned_runtime_launch(
             activate(identity, cached)
 
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
+
+        peek_best = getattr(tuner, "peek_best", None)
+        is_live_repeat = (
+            identity == last_unprepared_identity
+            and bool(last_unprepared_refs)
+            and all(ref() is not None for ref in last_unprepared_refs)
+        )
+
+        if (
+            fast_preprocessor is not None
+            and callable(peek_best)
+            and not is_live_repeat
+        ):
+            fast_res = fast_preprocessor(args, kwargs)
+            if fast_res is not None:
+                fast_key, fast_public = fast_res
+                fast_selected = peek_best(fast_key)
+                if fast_selected is not None:
+                    try_direct = getattr(fast_selected, "_ninetoothed_try_direct", None)
+                    if try_direct is not None:
+                        hit = try_direct(
+                            (fast_key, len(args), ()),
+                            args,
+                            kwargs,
+                            fast_public,
+                        )
+                        if hit is not _DIRECT_PLAN_MISS:
+                            last_unprepared_identity = identity
+                            last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
+                            record(fast_selected)
+                            return hit
 
         public = _public_values(
             compilation.launch_abi,
