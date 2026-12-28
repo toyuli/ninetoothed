@@ -73,3 +73,34 @@ def test_serial_two_pass_reduction_hoists_loop_invariant_inner_reduction():
     ]
     assert len(cuda_reduce_loops) == 2, cuda_reduce_loops
 
+
+def test_tile_and_symbol_simplification_eliminates_redundant_row_divisors():
+    pytest.importorskip("triton")
+    import ninetoothed
+    from ninetoothed import Symbol, Tensor, block_size
+    from ninetoothed.compiler import lower as lower_application
+
+    assert repr(Symbol(0) < Symbol(1)) == "True"
+    assert repr(Symbol(0) >= Symbol(0)) == "True"
+    assert repr((Symbol(0) < Symbol(1)) & Symbol("cond")) == "cond"
+    assert repr(Symbol("idx") % Symbol(1)) == "0"
+
+    row_x = Tensor(2, dtype=ninetoothed.float32).tile((1, -1))
+    assert row_x.shape[1] == 1
+
+    def _elem_arr(x, y, BS=block_size()):
+        return x.tile((BS,)), y.tile((BS,))
+
+    def _elem_app(x, y):
+        y = x + 1.0  # noqa: F841
+
+    src = lower_application(
+        _elem_arr,
+        _elem_app,
+        (Tensor(1, dtype=ninetoothed.float32), Tensor(1, dtype=ninetoothed.float32)),
+        backend="triton",
+    ).primary_source
+    assert "block = max(256, triton.next_power_of_2(" in src
+    assert "- 1 + 1 - 1 + 1" not in src
+
+

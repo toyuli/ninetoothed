@@ -271,6 +271,9 @@ class Tensor:
         for self_size, tile_size, stride, spacing in zip(
             self.shape, tile_shape, strides, dilation
         ):
+            raw_tile_size = tile_size
+            raw_stride = stride
+
             if tile_size == -1:
                 tile_size = self_size
 
@@ -283,8 +286,20 @@ class Tensor:
 
                 return (x + y - 1) // y
 
-            new_size = (
-                (
+            if stride == 0:
+                new_size = -1
+            elif raw_tile_size == -1 and raw_stride == -1 and spacing == 1:
+                new_size = 1
+            elif tile_size == 1 and stride == 1 and spacing == 1:
+                new_size = self_size
+            elif (
+                spacing == 1
+                and not floor_mode
+                and Symbol(stride) == Symbol(tile_size)
+            ):
+                new_size = (self_size + tile_size - 1) // tile_size
+            else:
+                new_size = (
                     _div(
                         self_size - spacing * (tile_size - 1) - 1,
                         stride,
@@ -292,9 +307,6 @@ class Tensor:
                     )
                     + 1
                 )
-                if stride != 0
-                else -1
-            )
 
             outer_shape.append(new_size)
             outer_strides.append(stride)

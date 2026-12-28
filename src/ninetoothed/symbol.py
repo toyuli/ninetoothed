@@ -121,6 +121,14 @@ class Symbol:
         if other == 0:
             return self
 
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value + other._node.value)
+
         return type(self)(ast.BinOp(left=self._node, op=ast.Add(), right=other._node))
 
     def __radd__(self, other):
@@ -134,6 +142,14 @@ class Symbol:
 
         if other == 0:
             return self
+
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value - other._node.value)
 
         return type(self)(ast.BinOp(left=self._node, op=ast.Sub(), right=other._node))
 
@@ -149,6 +165,17 @@ class Symbol:
         if other == 1:
             return self
 
+        if self == 0 or other == 0:
+            return type(self)(0)
+
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value * other._node.value)
+
         return type(self)(ast.BinOp(left=self._node, op=ast.Mult(), right=other._node))
 
     def __rmul__(self, other):
@@ -157,8 +184,17 @@ class Symbol:
     def __floordiv__(self, other):
         other = type(self)(other)
 
-        if isinstance(other._node, ast.Constant) and other._node.value == 1:
+        if other == 1 or self == 0:
             return self
+
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+            and other._node.value != 0
+        ):
+            return type(self)(self._node.value // other._node.value)
 
         return type(self)(
             ast.BinOp(left=self._node, op=ast.FloorDiv(), right=other._node)
@@ -167,10 +203,30 @@ class Symbol:
     def __mod__(self, other):
         other = type(self)(other)
 
+        if other == 1 or self == 0:
+            return type(self)(0)
+
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+            and other._node.value != 0
+        ):
+            return type(self)(self._node.value % other._node.value)
+
         return type(self)(ast.BinOp(left=self._node, op=ast.Mod(), right=other._node))
 
     def __lt__(self, other):
         other = type(self)(other)
+
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value < other._node.value)
 
         return type(self)(
             ast.Compare(left=self._node, ops=[ast.Lt()], comparators=[other._node])
@@ -179,12 +235,28 @@ class Symbol:
     def __le__(self, other):
         other = type(self)(other)
 
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value <= other._node.value)
+
         return type(self)(
             ast.Compare(left=self._node, ops=[ast.LtE()], comparators=[other._node])
         )
 
     def __gt__(self, other):
         other = type(self)(other)
+
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value > other._node.value)
 
         return type(self)(
             ast.Compare(left=self._node, ops=[ast.Gt()], comparators=[other._node])
@@ -193,12 +265,26 @@ class Symbol:
     def __ge__(self, other):
         other = type(self)(other)
 
+        if (
+            isinstance(self._node, ast.Constant)
+            and isinstance(other._node, ast.Constant)
+            and type(self._node.value) is int
+            and type(other._node.value) is int
+        ):
+            return type(self)(self._node.value >= other._node.value)
+
         return type(self)(
             ast.Compare(left=self._node, ops=[ast.GtE()], comparators=[other._node])
         )
 
     def __and__(self, other):
         other = type(self)(other)
+
+        if isinstance(self._node, ast.Constant) and type(self._node.value) is bool:
+            return other if self._node.value else self
+
+        if isinstance(other._node, ast.Constant) and type(other._node.value) is bool:
+            return self if other._node.value else other
 
         return type(self)(
             ast.BinOp(left=self._node, op=ast.BitAnd(), right=other._node)

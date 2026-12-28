@@ -639,7 +639,15 @@ class TritonTarget(EmitterTarget):
             block = f"triton.next_power_of_2({context.total})"
             offsets = "tl.arange(0, BLOCK)"
         else:
-            block = str(block_size)
+            if (
+                "triton_block_size" not in target_metadata
+                and len(context.axes) == 1
+                and is_meta(context.axes[0])
+                and context.axes[0] in context.shape_params
+            ):
+                block = f"max({block_size}, triton.next_power_of_2({context.axes[0]}))"
+            else:
+                block = str(block_size)
             offsets = f"{program_id} * BLOCK + tl.arange(0, BLOCK)"
 
         launch_params = ", ".join(
