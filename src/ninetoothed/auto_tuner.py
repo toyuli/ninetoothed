@@ -50,6 +50,10 @@ class AutoTuner:
 
         self._best_func = {}
 
+    def peek_best(self, arg_key):
+        """Return the already-selected candidate for ``arg_key`` without launching."""
+        return self._best_func.get(arg_key)
+
     def __call__(self, *args, **kwargs):
         if self._validator is not None:
             self._validator(args, kwargs)

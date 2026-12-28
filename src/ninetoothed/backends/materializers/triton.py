@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -206,10 +207,15 @@ def _materialize(compilation):
     return handle
 
 
-def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
-    from ninetoothed.compiler.runtime import _runtime_wrapper
+_DIRECT_PLAN_CACHE_SIZE = 8
+_DIRECT_PLAN_MISS = object()
 
-    bindings = {binding.name: binding for binding in compilation.launch_abi.kernel_args}
+
+def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
+    from ninetoothed.compiler.runtime import _first_output, _runtime_wrapper
+
+    abi = compilation.launch_abi
+    bindings = {binding.name: binding for binding in abi.kernel_args}
     meta_values = {
         str(bindings[name].source): value
         for name, value in dict(candidate.get("meta_parameters", {})).items()
@@ -225,9 +231,9 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         _ninetoothed_num_stages=int(candidate["num_stages"]),
     )
 
-    return _runtime_wrapper(
+    wrapped = _runtime_wrapper(
         function,
-        compilation.launch_abi,
+        abi,
         specs=compilation.kernel.tensors,
         device_types=runtime_device_types(compilation),
         binding_overrides=meta_values,
@@ -237,9 +243,85 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         validate_bindings=validate_bindings,
     )
 
+    direct_eligible = abi.named_layout is None and not any(
+        binding.kind.startswith("jagged_") for binding in abi.kernel_args
+    )
+    direct_plans = {}
+
+    def _has_nan_scalar(args, kwargs):
+        for val in (*args, *kwargs.values()):
+            val_type = type(val)
+            if val_type is float and val != val:
+                return True
+            if val_type is complex and (val.real != val.real or val.imag != val.imag):
+                return True
+        return False
+
+    def record_direct(plan_key, args, kwargs, prepared):
+        if not direct_eligible or prepared.empty:
+            return
+
+        invocation_plan = prepared.invocation_plan
+
+        if invocation_plan is None or (
+            getattr(invocation_plan, "requires_values", True) is not False
+        ):
+            return
+
+        if _has_nan_scalar(args, kwargs):
+            return
+
+        arg_types = (
+            tuple(type(val) for val in args),
+            tuple((name, type(val)) for name, val in kwargs.items()) if kwargs else (),
+        )
+        direct_plans.pop(plan_key, None)
+
+        if len(direct_plans) >= _DIRECT_PLAN_CACHE_SIZE:
+            direct_plans.pop(next(iter(direct_plans)))
+
+        direct_plans[plan_key] = (arg_types, invocation_plan)
+
+    def try_direct(plan_key, args, kwargs, public):
+        entry = direct_plans.get(plan_key)
+
+        if entry is None:
+            return _DIRECT_PLAN_MISS
+
+        arg_types, invocation_plan = entry
+
+        if tuple(type(val) for val in args) != arg_types[0]:
+            return _DIRECT_PLAN_MISS
+
+        if (tuple((name, type(val)) for name, val in kwargs.items()) if kwargs else ()) != arg_types[1]:
+            return _DIRECT_PLAN_MISS
+
+        if _has_nan_scalar(args, kwargs):
+            return _DIRECT_PLAN_MISS
+
+        if validate_bindings is not None:
+            try:
+                validate_bindings(dict(public) | meta_values)
+            except Exception:  # noqa: BLE001
+                return _DIRECT_PLAN_MISS
+
+        result = invocation_plan((), args, kwargs)
+
+        if result is not None and not abi.outputs:
+            return result
+        return _first_output(abi, public)
+
+    wrapped._ninetoothed_record_direct = record_direct
+    wrapped._ninetoothed_try_direct = try_direct
+
+    return wrapped
+
 
 def _triton_prepare_invocation(function, kernel, *, static_bake=False):
-    from ninetoothed.compiler.runtime import _is_cacheable_runtime_literal
+    from ninetoothed.compiler.runtime import (
+        _is_cacheable_runtime_literal,
+        _runtime_literal_key,
+    )
 
     if kernel is None:
         return None
@@ -441,19 +523,39 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
         if static_values is None or call_sources is None:
             return None
 
-        # Tensor slots in `static_values` are None, so record their observable
-        # structure here too: the dry run sees the resolved (flattened) views.
-        tensor_shape = tuple(
-            (
-                type(value),
-                tuple(value.shape),
-                value.dtype,
+        # Tensor slots in `static_values` are None, so record their full
+        # observable structure here too: the dry run sees the resolved
+        # (flattened) views and direct invocation must match by layout.
+        # Static literals use typed representation-aware keys so e.g. True and
+        # 1, or 1 and 1.0, cannot reuse one another's baked plan.  Any metadata
+        # that cannot be inspected safely disables baking for this call.
+        try:
+            resolved = []
+            for value in values:
+                shape = getattr(value, "shape", None)
+                dtype = getattr(value, "dtype", None)
+                if shape is not None and dtype is not None:
+                    stride = getattr(value, "stride", None)
+                    stride = tuple(stride()) if callable(stride) else None
+                    resolved.append(
+                        (
+                            type(value),
+                            tuple(shape),
+                            stride,
+                            dtype,
+                            getattr(value, "device", None),
+                        )
+                    )
+                else:
+                    resolved.append((type(value), _runtime_literal_key(value)))
+
+            static_key = tuple(
+                (type(value), _runtime_literal_key(value)) for value in static_values
             )
-            if hasattr(value, "shape") and hasattr(value, "dtype")
-            else value
-            for value in values
-        )
-        return (len(values), static_values, call_sources, tensor_shape)
+        except Exception:  # noqa: BLE001
+            return None
+
+        return (len(values), static_key, call_sources, tuple(resolved))
 
     def prepare_static(values, static_values=None, call_sources=None):
         shape = _bake_shape(values, static_values, call_sources)
@@ -563,7 +665,19 @@ def _tuned_runtime_launch(
 
     active_identity = None
     active = None
+    last_unprepared_identity = None
+    last_unprepared_refs = ()
     prepared_calls = {}
+
+    def _plain_tensor_refs(args, kwargs):
+        refs = []
+        for val in (*args, *kwargs.values()):
+            if getattr(val, "shape", None) is not None and hasattr(val, "dtype"):
+                try:
+                    refs.append(weakref.ref(val))
+                except TypeError:
+                    return ()
+        return tuple(refs)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -609,6 +723,7 @@ def _tuned_runtime_launch(
             return None
 
     def launch(*args, **kwargs):
+        nonlocal last_unprepared_identity, last_unprepared_refs
         active_snapshot = active
         active_identity_snapshot = active_identity
         identity = _runtime_call_identity(args, kwargs)
@@ -697,6 +812,13 @@ def _tuned_runtime_launch(
 
             return result
 
+        peek_best = getattr(tuner, "peek_best", None)
+
+        if selected is None and not alias_signature and callable(peek_best):
+            selected = peek_best(key)
+
+        plan_key = (key, len(args), tuple(kwargs) if kwargs else ())
+
         if selected is None:
             result = tuner(*args, **kwargs)
             selected = tuner._best_func[key]
@@ -707,9 +829,33 @@ def _tuned_runtime_launch(
             except Exception:  # noqa: BLE001
                 return result
 
+            if not alias_signature:
+                record_direct = getattr(selected, "_ninetoothed_record_direct", None)
+                if record_direct is not None:
+                    record_direct(plan_key, args, kwargs, prepared)
+
             remember_best_effort(identity, selection_key, selected, prepared)
 
             return result
+
+        is_live_repeat = (
+            identity == last_unprepared_identity
+            and bool(last_unprepared_refs)
+            and all(ref() is not None for ref in last_unprepared_refs)
+        )
+
+        if not alias_signature and not is_live_repeat:
+            try_direct = getattr(selected, "_ninetoothed_try_direct", None)
+            if try_direct is not None:
+                hit = try_direct(plan_key, args, kwargs, public)
+                if hit is not _DIRECT_PLAN_MISS:
+                    last_unprepared_identity = identity
+                    last_unprepared_refs = _plain_tensor_refs(args, kwargs)
+                    record(selected)
+                    return hit
+
+        last_unprepared_identity = None
+        last_unprepared_refs = ()
 
         try:
             prepared = selected._ninetoothed_prepare(args, kwargs, public=public)
@@ -718,6 +864,11 @@ def _tuned_runtime_launch(
             record(selected)
 
             return result
+
+        if not alias_signature:
+            record_direct = getattr(selected, "_ninetoothed_record_direct", None)
+            if record_direct is not None:
+                record_direct(plan_key, args, kwargs, prepared)
 
         result = selected._ninetoothed_invoke_prepared(
             prepared,

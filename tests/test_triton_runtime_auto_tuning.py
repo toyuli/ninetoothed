@@ -1246,3 +1246,123 @@ def test_auto_tuner_retries_transient_candidate_failures(tmp_path, monkeypatch):
     )
     assert second(1) == 4
     assert len(benchmarked) == 2
+
+
+def test_triton_tuned_fresh_output_skips_prepare_and_promotes_persistent_buffer(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(auto_tuner, "_AUTO_TUNING_CACHE_DIR", tmp_path)
+    kernel_calls = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                kernel_calls.append((grid, len(args), dict(kwargs)))
+
+            return launch
+
+    kernel = FakeKernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated_launch(
+        value,
+        output,
+        size,
+        _ninetoothed_num_warps=4,
+        _ninetoothed_num_stages=1,
+    ):
+        _prepared_test_kernel[(size,)](
+            value,
+            output,
+            size,
+            num_warps=_ninetoothed_num_warps,
+            num_stages=_ninetoothed_num_stages,
+        )
+        return output
+
+    abi = LaunchABI(
+        public_args=("value", "output"),
+        kernel_args=(
+            LaunchBinding(name="value", kind="tensor", source="value", access="read"),
+            LaunchBinding(
+                name="output", kind="tensor", source="output", access="write"
+            ),
+            LaunchBinding(name="size", kind="shape", source="value", dim=0),
+        ),
+        outputs=("output",),
+    )
+    candidates = (
+        {"id": "w4", "num_warps": 4, "num_stages": 1, "meta_parameters": {}},
+        {"id": "w8", "num_warps": 8, "num_stages": 1, "meta_parameters": {}},
+    )
+    compilation = SimpleNamespace(
+        launch_abi=abi,
+        kernel=SimpleNamespace(tensors=()),
+    )
+    cand_launches = tuple(
+        triton_materializer._candidate_launch(
+            compilation, generated_launch, kernel, cand, None
+        )
+        for cand in candidates
+    )
+
+    class TestTritonTuner(auto_tuner.AutoTuner):
+        @staticmethod
+        def _make_arg_key(args, kwargs):
+            return triton_materializer._triton_specialization_key(
+                compilation, args, kwargs
+            )
+
+    tuner = TestTritonTuner(
+        cand_launches,
+        ("w4", "w8"),
+        benchmark=lambda fn, a, kw: 2.0 if fn is cand_launches[0] else 1.0,
+        cache_namespace="fresh_out_direct",
+    )
+    handle = SimpleNamespace(_selected_tuning_candidate=None)
+    launch = triton_materializer._tuned_runtime_launch(
+        tuner,
+        dict(zip(cand_launches, candidates)),
+        handle,
+        compilation,
+    )
+
+    winner = cand_launches[1]
+    prepare_count = 0
+    orig_prepare = winner._ninetoothed_prepare
+
+    def counted_prepare(*a, **kw):
+        nonlocal prepare_count
+        prepare_count += 1
+        return orig_prepare(*a, **kw)
+
+    winner._ninetoothed_prepare = counted_prepare
+
+    x = torch.arange(16, dtype=torch.float32)
+    # Call 1 (cold): tunes and prepares once
+    out1 = torch.empty_like(x)
+    assert launch(x, out1) is out1
+    assert prepare_count == 1
+    del out1
+    gc.collect()
+
+    # Subsequent disposable fresh-output calls reuse direct plan without re-preparing
+    weak_outs = []
+    for _ in range(5):
+        fresh_out = torch.empty_like(x)
+        weak_outs.append(weakref.ref(fresh_out))
+        assert launch(x, fresh_out) is fresh_out
+        del fresh_out
+    gc.collect()
+    assert prepare_count == 1
+    assert all(ref() is None for ref in weak_outs)
+
+    # A reused persistent output buffer promotes to active prepared_calls on its 2nd hit
+    persistent_out = torch.empty_like(x)
+    assert launch(x, persistent_out) is persistent_out
+    assert prepare_count == 1
+    assert launch(x, persistent_out) is persistent_out
+    assert prepare_count == 2
+    assert launch(x, persistent_out) is persistent_out
+    assert prepare_count == 2
+
