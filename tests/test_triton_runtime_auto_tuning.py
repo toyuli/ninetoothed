@@ -1366,3 +1366,97 @@ def test_triton_tuned_fresh_output_skips_prepare_and_promotes_persistent_buffer(
     assert launch(x, persistent_out) is persistent_out
     assert prepare_count == 2
 
+
+def test_triton_single_candidate_fresh_output_skips_prepare_and_promotes_persistent(
+    monkeypatch,
+):
+    kernel_calls = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                kernel_calls.append((grid, len(args), dict(kwargs)))
+
+            return launch
+
+    kernel = FakeKernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated_launch(
+        value,
+        output,
+        size,
+        _ninetoothed_num_warps=4,
+        _ninetoothed_num_stages=1,
+    ):
+        _prepared_test_kernel[(size,)](
+            value,
+            output,
+            size,
+            num_warps=_ninetoothed_num_warps,
+            num_stages=_ninetoothed_num_stages,
+        )
+        return output
+
+    abi = LaunchABI(
+        public_args=("value", "output"),
+        kernel_args=(
+            LaunchBinding(name="value", kind="tensor", source="value", access="read"),
+            LaunchBinding(
+                name="output", kind="tensor", source="output", access="write"
+            ),
+            LaunchBinding(name="size", kind="shape", source="value", dim=0),
+        ),
+        outputs=("output",),
+    )
+    compilation = SimpleNamespace(
+        launch_abi=abi,
+        kernel=SimpleNamespace(tensors=()),
+    )
+    single_cand = triton_materializer._candidate_launch(
+        compilation,
+        generated_launch,
+        kernel,
+        {"id": "w1", "num_warps": 1, "num_stages": 1, "meta_parameters": {}},
+        None,
+    )
+
+    prepare_count = 0
+    orig_prepare = single_cand._ninetoothed_prepare
+
+    def counted_prepare(*a, **kw):
+        nonlocal prepare_count
+        prepare_count += 1
+        return orig_prepare(*a, **kw)
+
+    single_cand._ninetoothed_prepare = counted_prepare
+    launch = triton_materializer._single_triton_runtime_launch(
+        single_cand, compilation
+    )
+
+    x = torch.arange(16, dtype=torch.float32)
+    out1 = torch.empty_like(x)
+    assert launch(x, out1) is out1
+    assert prepare_count == 1
+    del out1
+    gc.collect()
+
+    weak_outs = []
+    for _ in range(5):
+        fresh_out = torch.empty_like(x)
+        weak_outs.append(weakref.ref(fresh_out))
+        assert launch(x, fresh_out) is fresh_out
+        del fresh_out
+    gc.collect()
+    assert prepare_count == 1
+    assert all(ref() is None for ref in weak_outs)
+
+    persistent_out = torch.empty_like(x)
+    assert launch(x, persistent_out) is persistent_out
+    assert prepare_count == 1
+    assert launch(x, persistent_out) is persistent_out
+    assert prepare_count == 2
+    assert launch(x, persistent_out) is persistent_out
+    assert prepare_count == 2
+
+

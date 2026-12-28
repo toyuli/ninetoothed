@@ -177,17 +177,31 @@ def _materialize(compilation):
         )
         wrapped = tuner
     elif candidate_launches:
-        wrapped = _verified_runtime_launch(candidate_launches[0])
+        wrapped = _single_triton_runtime_launch(
+            candidate_launches[0],
+            compilation,
+            validate_bindings,
+        )
     else:
-        wrapped = _verified_runtime_launch(
+        plain_launch = _attach_direct_dispatch(
             _runtime_wrapper(
                 launch,
                 compilation.launch_abi,
                 specs=compilation.kernel.tensors,
                 device_types=runtime_device_types(compilation),
-                prepare_invocation=_triton_prepare_invocation(launch, kernel),
+                prepare_invocation=_triton_prepare_invocation(
+                    launch, kernel, static_bake=True
+                ),
                 validate_bindings=validate_bindings,
-            )
+            ),
+            compilation.launch_abi,
+            {},
+            validate_bindings,
+        )
+        wrapped = _single_triton_runtime_launch(
+            plain_launch,
+            compilation,
+            validate_bindings,
         )
 
     handle = Handle(compilation, kernel, wrapped, source)
@@ -211,8 +225,271 @@ _DIRECT_PLAN_CACHE_SIZE = 8
 _DIRECT_PLAN_MISS = object()
 
 
+def _has_nan_runtime_scalar(args, kwargs):
+    for val in (*args, *kwargs.values()):
+        val_type = type(val)
+        if val_type is float and val != val:
+            return True
+        if val_type is complex and (val.real != val.real or val.imag != val.imag):
+            return True
+    return False
+
+
+def _plain_tensor_weakrefs(args, kwargs):
+    refs = []
+    for val in (*args, *kwargs.values()):
+        if getattr(val, "shape", None) is not None and hasattr(val, "dtype"):
+            try:
+                refs.append(weakref.ref(val))
+            except TypeError:
+                return ()
+    return tuple(refs)
+
+
+def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
+    from ninetoothed.compiler.runtime import _first_output
+
+    direct_eligible = abi.named_layout is None and not any(
+        binding.kind.startswith("jagged_") for binding in abi.kernel_args
+    )
+    direct_plans = {}
+
+    def record_direct(plan_key, args, kwargs, prepared):
+        if not direct_eligible or prepared.empty:
+            return
+
+        invocation_plan = prepared.invocation_plan
+
+        if invocation_plan is None or (
+            getattr(invocation_plan, "requires_values", True) is not False
+        ):
+            return
+
+        if _has_nan_runtime_scalar(args, kwargs):
+            return
+
+        arg_types = (
+            tuple(type(val) for val in args),
+            tuple((name, type(val)) for name, val in kwargs.items()) if kwargs else (),
+        )
+        direct_plans.pop(plan_key, None)
+
+        if len(direct_plans) >= _DIRECT_PLAN_CACHE_SIZE:
+            direct_plans.pop(next(iter(direct_plans)))
+
+        direct_plans[plan_key] = (arg_types, invocation_plan)
+
+    def try_direct(plan_key, args, kwargs, public):
+        entry = direct_plans.get(plan_key)
+
+        if entry is None:
+            return _DIRECT_PLAN_MISS
+
+        arg_types, invocation_plan = entry
+
+        if tuple(type(val) for val in args) != arg_types[0]:
+            return _DIRECT_PLAN_MISS
+
+        if (
+            tuple((name, type(val)) for name, val in kwargs.items()) if kwargs else ()
+        ) != arg_types[1]:
+            return _DIRECT_PLAN_MISS
+
+        if _has_nan_runtime_scalar(args, kwargs):
+            return _DIRECT_PLAN_MISS
+
+        if validate_bindings is not None:
+            try:
+                validate_bindings(dict(public) | meta_values)
+            except Exception:  # noqa: BLE001
+                return _DIRECT_PLAN_MISS
+
+        result = invocation_plan((), args, kwargs)
+
+        if result is not None and not abi.outputs:
+            return result
+        return _first_output(abi, public)
+
+    wrapped._ninetoothed_has_direct = lambda: bool(direct_plans)
+    wrapped._ninetoothed_record_direct = record_direct
+    wrapped._ninetoothed_try_direct = try_direct
+
+    return wrapped
+
+
+def _single_triton_runtime_launch(launch, compilation, validate_bindings=None):
+    from ninetoothed.compiler.runtime import (
+        _arm_prepared_runtime_launch,
+        _empty_launch,
+        _first_output,
+        _public_values,
+        _remember_verified_runtime_call,
+        _runtime_call_identity,
+        _two_tensor_call_identity,
+    )
+
+    active_identity = None
+    active = None
+    last_unprepared_identity = None
+    last_unprepared_refs = ()
+    has_direct = getattr(launch, "_ninetoothed_has_direct", None)
+    record_direct = getattr(launch, "_ninetoothed_record_direct", None)
+    try_direct = getattr(launch, "_ninetoothed_try_direct", None)
+    direct_check_enabled = record_direct is not None and try_direct is not None
+    prepared_calls = {}
+
+    def evict(identity, token):
+        nonlocal active, active_identity
+        cached = prepared_calls.get(identity)
+
+        if cached is not None and cached.cache_token is token:
+            prepared_calls.pop(identity, None)
+
+        if active is not None and active.cache_token is token:
+            active = None
+            active_identity = None
+
+    def activate(identity, prepared):
+        nonlocal active, active_identity
+        active_identity = identity
+        active = prepared
+
+    def remember(identity, prepared):
+        token = object()
+
+        def collected(_reference):
+            evict(identity, token)
+
+        prepared = _arm_prepared_runtime_launch(prepared, collected, token)
+
+        if prepared is not None:
+            _remember_verified_runtime_call(prepared_calls, identity, prepared)
+            activate(identity, prepared)
+
+        return prepared
+
+    def _maybe_record_cold(args, kwargs, prepared):
+        nonlocal direct_check_enabled
+        if not direct_check_enabled or prepared.empty:
+            return
+        inv = prepared.invocation_plan
+        if inv is None or (getattr(inv, "requires_values", True) is not False):
+            direct_check_enabled = False
+            return
+        key = _triton_specialization_key(compilation, args, kwargs)
+        plan_key = (key, len(args), tuple(kwargs) if kwargs else ())
+        record_direct(plan_key, args, kwargs, prepared)
+
+    def verified(*args, **kwargs):
+        nonlocal last_unprepared_identity, last_unprepared_refs
+        active_snapshot = active
+        active_identity_snapshot = active_identity
+        call_key = (
+            active_snapshot.guard.call_key(args, kwargs)
+            if active_snapshot is not None
+            and active_snapshot.guard.two_tensor_state is not None
+            else None
+        )
+        identity = (
+            _two_tensor_call_identity(call_key)
+            if call_key is not None
+            else _runtime_call_identity(args, kwargs)
+        )
+
+        if (
+            active_snapshot is not None
+            and identity == active_identity_snapshot
+            and active_snapshot.matches(
+                args,
+                kwargs,
+                identity_verified=True,
+                call_key=call_key,
+            )
+        ):
+            return active_snapshot.invoker(
+                active_snapshot,
+                args,
+                kwargs,
+            )
+
+        cached = prepared_calls.pop(identity, None)
+
+        if cached is not None and cached.matches(
+            args,
+            kwargs,
+            identity_verified=True,
+            call_key=call_key,
+        ):
+            prepared_calls[identity] = cached
+            activate(identity, cached)
+
+            return cached.invoker(cached, args, kwargs)
+
+        raw_identity = _runtime_call_identity(args, kwargs)
+        is_live_repeat = (
+            raw_identity == last_unprepared_identity
+            and bool(last_unprepared_refs)
+            and all(ref() is not None for ref in last_unprepared_refs)
+        )
+
+        if (
+            direct_check_enabled
+            and has_direct is not None
+            and has_direct()
+            and not is_live_repeat
+        ):
+            public = _public_values(
+                compilation.launch_abi,
+                args,
+                kwargs,
+                specs=compilation.kernel.tensors,
+                device_types=runtime_device_types(compilation),
+            )
+
+            if _empty_launch(compilation.launch_abi, public):
+                if validate_bindings is not None:
+                    validate_bindings(public)
+
+                return _first_output(compilation.launch_abi, public)
+
+            key = _triton_specialization_key(compilation, args, kwargs)
+            plan_key = (key, len(args), tuple(kwargs) if kwargs else ())
+            hit = try_direct(plan_key, args, kwargs, public)
+
+            if hit is not _DIRECT_PLAN_MISS:
+                last_unprepared_identity = raw_identity
+                last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
+                return hit
+
+            prepared = launch._ninetoothed_prepare(args, kwargs, public=public)
+            record_direct(plan_key, args, kwargs, prepared)
+        else:
+            last_unprepared_identity = None
+            last_unprepared_refs = ()
+            prepared = launch._ninetoothed_prepare(args, kwargs)
+            _maybe_record_cold(args, kwargs, prepared)
+
+        cached_prepared = remember(
+            _two_tensor_call_identity(prepared.guard.two_tensor_state)
+            if prepared.guard.two_tensor_state is not None
+            else raw_identity,
+            prepared,
+        )
+
+        return prepared.invoker(
+            cached_prepared or prepared,
+            args,
+            kwargs,
+        )
+
+    verified._ninetoothed_prepare = launch._ninetoothed_prepare
+    verified._ninetoothed_invoke_prepared = launch._ninetoothed_invoke_prepared
+
+    return verified
+
+
 def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
-    from ninetoothed.compiler.runtime import _first_output, _runtime_wrapper
+    from ninetoothed.compiler.runtime import _runtime_wrapper
 
     abi = compilation.launch_abi
     bindings = {binding.name: binding for binding in abi.kernel_args}
@@ -243,78 +520,7 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         validate_bindings=validate_bindings,
     )
 
-    direct_eligible = abi.named_layout is None and not any(
-        binding.kind.startswith("jagged_") for binding in abi.kernel_args
-    )
-    direct_plans = {}
-
-    def _has_nan_scalar(args, kwargs):
-        for val in (*args, *kwargs.values()):
-            val_type = type(val)
-            if val_type is float and val != val:
-                return True
-            if val_type is complex and (val.real != val.real or val.imag != val.imag):
-                return True
-        return False
-
-    def record_direct(plan_key, args, kwargs, prepared):
-        if not direct_eligible or prepared.empty:
-            return
-
-        invocation_plan = prepared.invocation_plan
-
-        if invocation_plan is None or (
-            getattr(invocation_plan, "requires_values", True) is not False
-        ):
-            return
-
-        if _has_nan_scalar(args, kwargs):
-            return
-
-        arg_types = (
-            tuple(type(val) for val in args),
-            tuple((name, type(val)) for name, val in kwargs.items()) if kwargs else (),
-        )
-        direct_plans.pop(plan_key, None)
-
-        if len(direct_plans) >= _DIRECT_PLAN_CACHE_SIZE:
-            direct_plans.pop(next(iter(direct_plans)))
-
-        direct_plans[plan_key] = (arg_types, invocation_plan)
-
-    def try_direct(plan_key, args, kwargs, public):
-        entry = direct_plans.get(plan_key)
-
-        if entry is None:
-            return _DIRECT_PLAN_MISS
-
-        arg_types, invocation_plan = entry
-
-        if tuple(type(val) for val in args) != arg_types[0]:
-            return _DIRECT_PLAN_MISS
-
-        if (tuple((name, type(val)) for name, val in kwargs.items()) if kwargs else ()) != arg_types[1]:
-            return _DIRECT_PLAN_MISS
-
-        if _has_nan_scalar(args, kwargs):
-            return _DIRECT_PLAN_MISS
-
-        if validate_bindings is not None:
-            try:
-                validate_bindings(dict(public) | meta_values)
-            except Exception:  # noqa: BLE001
-                return _DIRECT_PLAN_MISS
-
-        result = invocation_plan((), args, kwargs)
-
-        if result is not None and not abi.outputs:
-            return result
-        return _first_output(abi, public)
-
-    wrapped._ninetoothed_record_direct = record_direct
-    wrapped._ninetoothed_try_direct = try_direct
-
-    return wrapped
+    return _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings)
 
 
 def _triton_prepare_invocation(function, kernel, *, static_bake=False):
@@ -669,16 +875,6 @@ def _tuned_runtime_launch(
     last_unprepared_refs = ()
     prepared_calls = {}
 
-    def _plain_tensor_refs(args, kwargs):
-        refs = []
-        for val in (*args, *kwargs.values()):
-            if getattr(val, "shape", None) is not None and hasattr(val, "dtype"):
-                try:
-                    refs.append(weakref.ref(val))
-                except TypeError:
-                    return ()
-        return tuple(refs)
-
     def evict(identity, token):
         nonlocal active, active_identity
         cached = prepared_calls.get(identity)
@@ -850,7 +1046,7 @@ def _tuned_runtime_launch(
                 hit = try_direct(plan_key, args, kwargs, public)
                 if hit is not _DIRECT_PLAN_MISS:
                     last_unprepared_identity = identity
-                    last_unprepared_refs = _plain_tensor_refs(args, kwargs)
+                    last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
                     record(selected)
                     return hit
 
