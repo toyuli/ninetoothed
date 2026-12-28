@@ -90,6 +90,10 @@ class EmitContext:
     tensor_buffers: Mapping[str, tuple[str, tuple[str, ...]]] = field(
         default_factory=dict
     )
+    reduce_element_memo: dict[tuple[str, tuple[str, ...]], str] = field(
+        default_factory=dict
+    )
+    serial_loop_ancestors: tuple[tuple[str, "EmitContext"], ...] = ()
 
     def child(
         self,
@@ -147,6 +151,14 @@ class EmitContext:
             "scheduled_reductions": self.scheduled_reductions,
             "reduction_schedule": self.reduction_schedule,
             "tensor_buffers": self.tensor_buffers,
+            "reduce_element_memo": (
+                self.reduce_element_memo
+                if lines is None
+                else dict(self.reduce_element_memo)
+            ),
+            "serial_loop_ancestors": (
+                self.serial_loop_ancestors if lines is None else ()
+            ),
         }
         data.update(kwargs)
 

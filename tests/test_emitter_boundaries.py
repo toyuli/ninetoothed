@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 _EMITTERS = Path(__file__).parents[1] / "src" / "ninetoothed" / "backends" / "emitters"
 
 
@@ -21,3 +23,53 @@ def test_backend_strategies_only_use_public_shared_emitter_hooks():
     for name in ("cuda.py", "triton.py", "tilelang.py"):
         source = (_EMITTERS / name).read_text(encoding="utf-8")
         assert "common._" not in source
+
+
+def test_serial_two_pass_reduction_hoists_loop_invariant_inner_reduction():
+    pytest.importorskip("triton")
+    import ninetoothed
+    import ninetoothed.language as ntl
+    from ninetoothed import Tensor
+    from ninetoothed.compiler import lower as lower_application
+
+    def _dynamic_row_arrangement(x, y):
+        return x.tile((1, -1)), y.tile((1, -1))
+
+    def _two_pass_log_softmax_application(x, y):
+        x_f32 = ntl.cast(x, ntl.float32)
+        row_max = ntl.max(x_f32, 1)
+        shifted = x_f32 - row_max[:, None]
+        denom = ntl.sum(ntl.exp(shifted), 1)
+        y = ntl.cast(shifted - ntl.log(denom[:, None]), y.dtype)  # noqa: F841
+
+    tensors = (
+        Tensor(2, dtype=ninetoothed.float32),
+        Tensor(2, dtype=ninetoothed.float32),
+    )
+    triton_src = lower_application(
+        _dynamic_row_arrangement,
+        _two_pass_log_softmax_application,
+        tensors,
+        backend="triton",
+    ).primary_source
+    triton_for_lines = [
+        line for line in triton_src.splitlines() if line.lstrip().startswith("for ")
+    ]
+    assert len(triton_for_lines) == 2, triton_for_lines
+    first_indent = len(triton_for_lines[0]) - len(triton_for_lines[0].lstrip())
+    second_indent = len(triton_for_lines[1]) - len(triton_for_lines[1].lstrip())
+    assert first_indent == second_indent
+
+    cuda_src = lower_application(
+        _dynamic_row_arrangement,
+        _two_pass_log_softmax_application,
+        tensors,
+        backend="cuda",
+    ).primary_source
+    cuda_reduce_loops = [
+        line
+        for line in cuda_src.splitlines()
+        if line.lstrip().startswith("for (") and "_elem" in line
+    ]
+    assert len(cuda_reduce_loops) == 2, cuda_reduce_loops
+

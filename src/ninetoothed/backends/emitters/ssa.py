@@ -2551,6 +2551,72 @@ def _reduction_identity(operator: str, type_: ssa.Type, target: _Target) -> str:
     return target.literal(minimum if operator == "max" else maximum)
 
 
+_PURE_SERIAL_REDUCTION_OPCODES = frozenset(
+    {
+        "tensor.view",
+        "tensor.cast",
+        "tensor.extract",
+        "tensor.zeros",
+        "tensor.full",
+        "linalg.transpose",
+        "select.where",
+        "index.offset",
+        "shape.dim",
+        "mem.load",
+        "mem.data_ptr",
+    }
+)
+
+
+def _is_pure_serial_reduction_subgraph(
+    root_op: ssa.Operation, ctx: _EmitContext
+) -> bool:
+    """Return True when `root_op` is a side-effect-free reduction safe to memoize/hoist."""
+    if not root_op.results or ctx.bindings:
+        return False
+
+    worklist = [root_op.results[0].name]
+    visited: set[str] = set()
+
+    while worklist:
+        val_name = worklist.pop()
+        if val_name in visited:
+            continue
+        visited.add(val_name)
+
+        if not val_name.startswith("%"):
+            if val_name == ctx.output:
+                return False
+            continue
+
+        node = ctx.operations.get(val_name)
+        if node is None:
+            continue
+        if node.regions:
+            return False
+        if not (
+            node.opcode.startswith(("arith.", "cmp.", "math.", "dtype.", "reduce."))
+            or node.opcode in _PURE_SERIAL_REDUCTION_OPCODES
+        ):
+            return False
+        worklist.extend(node.operands)
+
+    return True
+
+
+def _context_hoist_signature(ctx: _EmitContext) -> tuple[Any, ...]:
+    return (
+        ctx.index_expr,
+        ctx.outer_index_expr,
+        ctx.inner_index_expr,
+        ctx.mask_expr,
+        ctx.reduce_axis,
+        ctx.reduce_index,
+        ctx.reduce_flattened,
+        ctx.layout_contiguous,
+    )
+
+
 def _emit_reduce_element(
     op: ssa.Operation,
     coords: tuple[str, ...],
@@ -2578,6 +2644,38 @@ def _emit_reduce_element(
             else _axis_extent(ctx, axis)
         )
 
+    can_memo = _is_pure_serial_reduction_subgraph(op, ctx)
+    norm_coords = tuple(item.strip() for item in coords)
+    memo_key = (op.results[0].name, norm_coords) if can_memo else None
+
+    if memo_key is not None and memo_key in ctx.reduce_element_memo:
+        return ctx.reduce_element_memo[memo_key]
+
+    if memo_key is not None and ctx.serial_loop_ancestors:
+        used_syms: set[str] = set()
+        for text in (*norm_coords, str(upper)):
+            used_syms.update(_symbols_in_text(text))
+        cur_sig = _context_hoist_signature(ctx)
+        ancestors = ctx.serial_loop_ancestors
+        hoist_idx: int | None = None
+
+        for idx_a in range(len(ancestors)):
+            if all(
+                ancestors[j][0] not in used_syms
+                and _context_hoist_signature(ancestors[j][1]) == cur_sig
+                for j in range(idx_a, len(ancestors))
+            ):
+                hoist_idx = idx_a
+                break
+
+        if hoist_idx is not None:
+            hoist_ctx = ancestors[hoist_idx][1]
+            hoisted_expr = _emit_reduce_element(op, coords, hoist_ctx, local=None)
+            for j in range(hoist_idx, len(ancestors)):
+                ancestors[j][1].reduce_element_memo[memo_key] = hoisted_expr
+            ctx.reduce_element_memo[memo_key] = hoisted_expr
+            return hoisted_expr
+
     if local is None:
         local = _fresh_temp(ctx, f"{_local_symbol(op.results[0].name, ctx)}_elem")
 
@@ -2594,21 +2692,23 @@ def _emit_reduce_element(
     mutable = _uses_mutable_scalar_slots(ctx.target)
 
     if mutable:
-        ctx.lines.extend(
+        decl_lines = list(
             _mutable_scalar_decl_lines(ctx.target, result_type, local, init)
         )
         acc_expr = _mutable_scalar_read(ctx.target, local)
     else:
-        ctx.lines.append(ctx.target.local_decl(result_type, local, init))
+        decl_lines = [ctx.target.local_decl(result_type, local, init)]
         acc_expr = local
 
     loop_var = f"{local}_i"
-    ctx.lines.append(ctx.target.loop_header(loop_var, "0", upper, "1"))
+    header_line = ctx.target.loop_header(loop_var, "0", upper, "1")
     body_lines: list[str] = []
     body = ctx.child(
         lines=body_lines,
         memo=dict(ctx.memo),
         local_suffix=_nested_local_suffix(ctx, local),
+        reduce_element_memo=dict(ctx.reduce_element_memo),
+        serial_loop_ancestors=(*ctx.serial_loop_ancestors, (loop_var, ctx)),
     )
 
     if axis is None:
@@ -2619,6 +2719,9 @@ def _emit_reduce_element(
     else:
         operand_coords = coords[:axis] + (loop_var,) + coords[axis:]
 
+    # Emit loop body before appending outer decl_lines/header_line to `ctx.lines`
+    # so any loop-invariant inner reduction hoisted into `ctx` is emitted strictly
+    # BEFORE this outer reduction loop!
     term = _emit_element(operand, operand_coords, body)
     mask = _reduction_input_mask(operand, operand_coords, body)
 
@@ -2633,11 +2736,17 @@ def _emit_reduce_element(
             mutable=mutable,
         )
     )
+    ctx.lines.extend(decl_lines)
+    ctx.lines.append(header_line)
     ctx.lines.extend(_indent_lines(body_lines, ctx.target))
 
     if ctx.target.c_style_syntax:
         ctx.lines.append("}")
-    return ctx.target.reduction_result(acc_expr, op.results[0].type)
+
+    final_expr = ctx.target.reduction_result(acc_expr, op.results[0].type)
+    if memo_key is not None:
+        ctx.reduce_element_memo[memo_key] = final_expr
+    return final_expr
 
 
 def _emit_offset_element(
