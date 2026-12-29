@@ -104,3 +104,30 @@ def test_tile_and_symbol_simplification_eliminates_redundant_row_divisors():
     assert "- 1 + 1 - 1 + 1" not in src
 
 
+def test_kronecker_delta_sum_collapses_linear_offset_scan():
+    pytest.importorskip("triton")
+    import ninetoothed.language as ntl
+    from ninetoothed import Tensor
+    from ninetoothed.compiler import lower as lower_application
+
+    def _gather_arr(index, weight, out):
+        idx_arr = index[:, None, None].expand((-1, 13, 29))
+        w_arr = weight.permute((1, 0))[None, :, :].expand((index.shape[0], -1, -1))
+        out_arr = out.unsqueeze(2).tile((1, 13, 1))
+        out_arr.dtype = out_arr.dtype.squeeze(2)
+        return idx_arr.tile((1, 13, 29)), w_arr.tile((1, 13, 29)), out_arr
+
+    def _gather_app(index, weight, out):
+        out = ntl.sum(weight * (index == weight.offsets(0)), axis=2)  # noqa: F841
+
+    src = lower_application(
+        _gather_arr,
+        _gather_app,
+        (Tensor(1), Tensor(2), Tensor(2)),
+        backend="triton",
+    ).primary_source
+    assert "for " not in src
+    assert "_ksafe_" in src and "tl.where(" in src
+
+
+

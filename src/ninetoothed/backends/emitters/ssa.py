@@ -227,7 +227,101 @@ def _row_reduction_schedule(
             f"requires BLOCK={block}, exceeding the backend tensor numel "
             f"limit {limit}; hierarchical reduction is not implemented."
         )
+
+    if _program_uses_kronecker_delta_reduction(program, target, reduction):
+        return None
+
     return reduction
+
+
+def _program_uses_kronecker_delta_reduction(
+    program: ssa.Program,
+    target: _Target,
+    reduction: Mapping[str, Any],
+) -> bool:
+    if (
+        not target.vector_value_semantics
+        or target.c_style_syntax
+        or target.tir_value_semantics
+        or len(program.blocks) != 1
+        or len(reduction.get("reductions", ())) != 1
+    ):
+        return False
+
+    schedule = program.metadata.get("schedule", {})
+    if isinstance(schedule, Mapping) and schedule.get("row_group", {}).get("enabled"):
+        return False
+
+    try:
+        axis = int(reduction["axis"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+    val_coord = f"value_{axis}"
+    red_name = str(reduction["reductions"][0])
+    op_map = {
+        res.name: op
+        for op in program.blocks[0].operations
+        for res in op.results
+    }
+    inp_map = {v.name: v for v in program.inputs}
+
+    red_op = op_map.get(red_name)
+    if red_op is None or red_op.opcode != "reduce.sum" or len(red_op.operands) != 1:
+        return False
+
+    mul_op = op_map.get(red_op.operands[0])
+    if (
+        mul_op is None
+        or mul_op.opcode not in {"arith.mul", "arith.multiply"}
+        or len(mul_op.operands) != 2
+    ):
+        return False
+
+    try:
+        import sympy
+    except ImportError:
+        return False
+
+    m0, m1 = mul_op.operands
+    for eq_name in (m0, m1):
+        eq_op = op_map.get(eq_name)
+        if eq_op is None or eq_op.opcode != "cmp.eq" or len(eq_op.operands) != 2:
+            continue
+        e0, e1 = eq_op.operands
+        for idx_name, off_name in ((e0, e1), (e1, e0)):
+            off_op = op_map.get(off_name)
+            if (
+                off_op is None
+                or off_op.opcode != "index.offset"
+                or len(off_op.operands) != 1
+            ):
+                continue
+            idx_inp = inp_map.get(idx_name)
+            off_inp = inp_map.get(off_op.operands[0])
+            if idx_inp is None or off_inp is None:
+                continue
+            idx_tmpls = idx_inp.type.attrs.get("access_templates", ())
+            off_tmpls = off_inp.type.attrs.get("access_templates", ())
+            if len(idx_tmpls) != 1 or len(off_tmpls) != 1:
+                continue
+            idx_lin = str(idx_tmpls[0].get("linear_offset", ""))
+            if val_coord in _symbols_in_text(idx_lin):
+                continue
+            off_dim = int(off_op.attrs.get("dim", 0) or 0)
+            off_list = tuple(off_tmpls[0].get("offsets", ()))
+            if not (0 <= off_dim < len(off_list)):
+                continue
+            try:
+                v_sym = sympy.Symbol(val_coord)
+                off_expr = sympy.sympify(str(off_list[off_dim]))
+                off_zero = off_expr.subs({v_sym: 0})
+                if sympy.simplify(off_expr - off_zero - v_sym) == 0:
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+
+    return False
 
 
 def _static_integer(value) -> int | None:
@@ -2617,6 +2711,271 @@ def _context_hoist_signature(ctx: _EmitContext) -> tuple[Any, ...]:
     )
 
 
+def _try_emit_kronecker_delta_sum(
+    op: ssa.Operation,
+    operand: str,
+    operand_axes: tuple[str, ...],
+    axis: int | None,
+    upper: str,
+    coords: tuple[str, ...],
+    result_type: ssa.Type,
+    init: str,
+    local: str,
+    ctx: _EmitContext,
+) -> str | None:
+    """Collapse `sum_{i=0}^{N-1} term(i) * (idx == base + i)` to an O(1) masked lookup."""
+    if (
+        axis is None
+        or not (0 <= axis < len(operand_axes))
+        or not ctx.target.vector_value_semantics
+        or ctx.target.c_style_syntax
+        or ctx.target.tir_value_semantics
+        or ctx.bindings
+    ):
+        return None
+
+    mul_op = ctx.operations.get(operand)
+    if (
+        mul_op is None
+        or mul_op.opcode not in {"arith.mul", "arith.multiply"}
+        or len(mul_op.operands) != 2
+        or not mul_op.results
+    ):
+        return None
+
+    mul_axes = tuple(str(d) for d in mul_op.results[0].type.shape)
+    if mul_axes != tuple(str(d) for d in operand_axes):
+        return None
+
+    probe_var = "__nt_delta_probe_i"
+    idx_ = 0
+    while probe_var in ctx.parameter_names:
+        idx_ += 1
+        probe_var = f"__nt_delta_probe_{idx_}"
+
+    var_op_coords = coords[:axis] + (probe_var,) + coords[axis:]
+    zero_op_coords = coords[:axis] + ("0",) + coords[axis:]
+
+    try:
+        import sympy
+    except ImportError:
+        return None
+
+    m0, m1 = mul_op.operands
+    for eq_name, term_name in ((m0, m1), (m1, m0)):
+        eq_op = ctx.operations.get(eq_name)
+        if (
+            eq_op is None
+            or eq_op.opcode != "cmp.eq"
+            or len(eq_op.operands) != 2
+        ):
+            continue
+
+        eq_axes = _value_axes(eq_name, ctx)
+        var_eq_coords = _broadcast_coords(var_op_coords, mul_axes, eq_axes)
+        zero_eq_coords = _broadcast_coords(zero_op_coords, mul_axes, eq_axes)
+
+        e0, e1 = eq_op.operands
+        for idx_name, off_name in ((e0, e1), (e1, e0)):
+            off_op = ctx.operations.get(off_name)
+            if off_op is None or off_op.opcode != "index.offset":
+                continue
+
+            off_axes = _value_axes(off_name, ctx)
+            var_off_coords = _broadcast_coords(var_eq_coords, eq_axes, off_axes)
+            zero_off_coords = _broadcast_coords(zero_eq_coords, eq_axes, off_axes)
+
+            p_ctx_var = ctx.child(
+                lines=[],
+                memo=dict(ctx.memo),
+                temp_counter=list(ctx.temp_counter),
+                reduce_element_memo=dict(ctx.reduce_element_memo),
+            )
+            p_ctx_zero = ctx.child(
+                lines=[],
+                memo=dict(ctx.memo),
+                temp_counter=list(ctx.temp_counter),
+                reduce_element_memo=dict(ctx.reduce_element_memo),
+            )
+            try:
+                off_var_expr = _emit_element(off_name, var_off_coords, p_ctx_var)
+                off_zero_expr = _emit_element(off_name, zero_off_coords, p_ctx_zero)
+            except Exception:  # noqa: BLE001
+                continue
+
+            if p_ctx_var.lines or p_ctx_zero.lines:
+                continue
+
+            try:
+                p_sym = sympy.Symbol(probe_var)
+                s_var = sympy.sympify(off_var_expr)
+                s_zero = sympy.sympify(off_zero_expr)
+                if p_sym in s_zero.free_symbols:
+                    continue
+                if sympy.simplify(s_var - s_zero - p_sym) != 0:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+
+            idx_axes = _value_axes(idx_name, ctx)
+            var_idx_coords = _broadcast_coords(var_eq_coords, eq_axes, idx_axes)
+            zero_idx_coords = _broadcast_coords(zero_eq_coords, eq_axes, idx_axes)
+
+            idx_invariant = False
+            if idx_name in ctx.tensor_infos:
+                idx_info = ctx.tensor_infos[idx_name]
+                idx_tmpl = _access_template(
+                    idx_info, _dtype_level(idx_name, ctx)
+                )
+                tmpl_shape = (
+                    tuple(idx_tmpl.get("shape", ()))
+                    if idx_tmpl is not None
+                    else ()
+                )
+                if len(tmpl_shape) == len(var_idx_coords):
+                    dep_syms = {
+                        f"value_{d}"
+                        for d, c_expr in enumerate(var_idx_coords)
+                        if probe_var in _symbols_in_text(c_expr)
+                    }
+                    lin_syms = set(
+                        _symbols_in_text(
+                            str(idx_tmpl.get("linear_offset", ""))
+                        )
+                    )
+                    off_syms = set().union(
+                        *(
+                            _symbols_in_text(str(o))
+                            for o in idx_tmpl.get("offsets", ())
+                        )
+                    )
+                    if not (dep_syms & (lin_syms | off_syms)):
+                        mask_clauses = [
+                            c.strip()
+                            for c in str(idx_tmpl.get("mask", "True")).split("&")
+                            if c.strip()
+                        ]
+                        clauses_ok = True
+                        s_upper = sympy.sympify(upper)
+                        for clause in mask_clauses:
+                            c_syms = set(_symbols_in_text(clause))
+                            hit_deps = c_syms & dep_syms
+                            if not hit_deps:
+                                continue
+                            if len(hit_deps) != 1:
+                                clauses_ok = False
+                                break
+                            v_s = next(iter(hit_deps))
+                            inner = clause
+                            while inner.startswith("(") and inner.endswith(")"):
+                                inner = inner[1:-1].strip()
+                            if inner == f"{v_s} >= 0" or inner == f"0 <= {v_s}":
+                                continue
+                            if "<" in inner and "<=" not in inner:
+                                lhs_t, rhs_t = (
+                                    p.strip() for p in inner.split("<", 1)
+                                )
+                                if lhs_t == v_s and (
+                                    sympy.simplify(
+                                        sympy.sympify(rhs_t) - s_upper
+                                    )
+                                    == 0
+                                ):
+                                    continue
+                            clauses_ok = False
+                            break
+                        idx_invariant = clauses_ok
+
+            if not idx_invariant:
+                p_ctx_idx = ctx.child(
+                    lines=[],
+                    memo=dict(ctx.memo),
+                    temp_counter=list(ctx.temp_counter),
+                    reduce_element_memo=dict(ctx.reduce_element_memo),
+                )
+                try:
+                    idx_probe_expr = _emit_element(
+                        idx_name, var_idx_coords, p_ctx_idx
+                    )
+                    idx_probe_mask = _reduction_input_mask(
+                        idx_name, var_idx_coords, p_ctx_idx
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+
+                if (
+                    probe_var not in _symbols_in_text(idx_probe_expr)
+                    and all(
+                        probe_var not in _symbols_in_text(ln)
+                        for ln in p_ctx_idx.lines
+                    )
+                    and (
+                        idx_probe_mask is None
+                        or probe_var not in _symbols_in_text(idx_probe_mask)
+                    )
+                ):
+                    idx_invariant = True
+
+            if not idx_invariant:
+                continue
+
+            # Algebraic identity verified: emit O(1) clamped lookup
+            index_type = ssa.Type(kind="index", dtype="int64")
+            bool_type = ssa.Type(kind="scalar", dtype="bool")
+
+            raw_idx_expr = _emit_element(idx_name, zero_idx_coords, ctx)
+            idx_local = _fresh_temp(ctx, f"{local}_idx")
+            ctx.lines.append(ctx.target.local_decl(index_type, idx_local, raw_idx_expr))
+
+            idx_i64 = ctx.target.cast("int64", f"({idx_local})")
+            k_local = _fresh_temp(ctx, f"{local}_k")
+            k_expr = (
+                idx_i64
+                if _is_zero_expr(off_zero_expr)
+                else f"({idx_i64} - ({off_zero_expr}))"
+            )
+            ctx.lines.append(ctx.target.local_decl(index_type, k_local, k_expr))
+
+            ok_local = _fresh_temp(ctx, f"{local}_ok")
+            ok_parts = [
+                f"({idx_i64} == ({idx_local}))",
+                f"(({k_local}) >= 0)",
+                f"(({k_local}) < ({upper}))",
+            ]
+            if ctx.mask_expr:
+                ok_parts.insert(0, f"({ctx.mask_expr})")
+            ctx.lines.append(
+                ctx.target.local_decl(bool_type, ok_local, " & ".join(ok_parts))
+            )
+
+            ksafe_local = _fresh_temp(ctx, f"{local}_ksafe")
+            ctx.lines.append(
+                ctx.target.local_decl(
+                    index_type,
+                    ksafe_local,
+                    ctx.target.where(ok_local, k_local, ctx.target.literal(0)),
+                )
+            )
+
+            safe_op_coords = coords[:axis] + (ksafe_local,) + coords[axis:]
+            term_axes = _value_axes(term_name, ctx)
+            safe_term_coords = _broadcast_coords(safe_op_coords, mul_axes, term_axes)
+            hit_term = _emit_element(term_name, safe_term_coords, ctx)
+            hit_mask = _reduction_input_mask(operand, safe_op_coords, ctx)
+
+            full_cond = (
+                f"({ok_local}) & ({hit_mask})" if hit_mask is not None else ok_local
+            )
+            promoted_term = ctx.target.reduce_update_typed(
+                "sum", init, hit_term, result_type.dtype
+            )
+            collapsed_expr = ctx.target.where(full_cond, promoted_term, init)
+            ctx.lines.append(ctx.target.local_decl(result_type, local, collapsed_expr))
+            return ctx.target.reduction_result(local, op.results[0].type)
+
+    return None
+
+
 def _emit_reduce_element(
     op: ssa.Operation,
     coords: tuple[str, ...],
@@ -2688,6 +3047,24 @@ def _emit_reduce_element(
         else "()"
     )
     result_type, init = _serial_reduction_init(op, result_type, ctx, shape)
+
+    if operator == "sum" and can_memo:
+        collapsed = _try_emit_kronecker_delta_sum(
+            op,
+            operand,
+            operand_axes,
+            axis,
+            str(upper),
+            coords,
+            result_type,
+            init,
+            local,
+            ctx,
+        )
+        if collapsed is not None:
+            if memo_key is not None:
+                ctx.reduce_element_memo[memo_key] = collapsed
+            return collapsed
 
     mutable = _uses_mutable_scalar_slots(ctx.target)
 

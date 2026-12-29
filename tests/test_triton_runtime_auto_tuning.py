@@ -1659,5 +1659,71 @@ def test_triton_compiled_kernel_fast_launcher_and_hook_fallback(device, monkeypa
     assert hook_events
 
 
+@pytest.mark.parametrize("device", get_available_devices())
+def test_triton_dynamic_row_vector_companion_and_kronecker_gather(device):
+    import ninetoothed.language as ntl
+
+    def _dyn_softmax_arr(x, out):
+        return x.tile((1, -1)), out.tile((1, -1))
+
+    def _dyn_softmax_app(x, out):
+        val = x.to(ntl.float32)
+        m = ntl.max(val, axis=1)
+        e = ntl.exp(val - m[:, None])
+        out = e / ntl.sum(e, axis=1)[:, None]  # noqa: F841
+
+    sm_handle = ninetoothed.make(
+        _dyn_softmax_arr,
+        _dyn_softmax_app,
+        (Tensor(2, other=float("-inf")), Tensor(2)),
+        backend="triton",
+        kernel_name=f"dyn_rowvec_sm_{uuid.uuid4().hex}",
+    )
+    assert hasattr(sm_handle, "_row_vector_companion")
+
+    # Prime / non-power-of-two shapes exercise vectorized companion accurately
+    for rows, cols in ((37, 53), (129, 257)):
+        x = torch.randn(rows, cols, device=device, dtype=torch.float32)
+        out = torch.empty_like(x)
+        sm_handle(x, out)
+        assert torch.allclose(out, torch.softmax(x, dim=-1), rtol=1e-4, atol=1e-5)
+
+    # Keyword invocation transparently exercises scalar-fallback without error
+    x_kw = torch.randn(11, 19, device=device, dtype=torch.float32)
+    out_kw = torch.empty_like(x_kw)
+    sm_handle(x=x_kw, out=out_kw)
+    assert torch.allclose(out_kw, torch.softmax(x_kw, dim=-1), rtol=1e-4, atol=1e-5)
+
+    # Kronecker-delta sum handles valid, negative, and out-of-range indices
+    def _emb_arr(index, weight, out):
+        idx_arr = index[:, None, None].expand((-1, 11, 17))
+        w_arr = weight.permute((1, 0))[None, :, :].expand((index.shape[0], -1, -1))
+        out_arr = out.unsqueeze(2).tile((1, 11, 1))
+        out_arr.dtype = out_arr.dtype.squeeze(2)
+        return idx_arr.tile((1, 11, 17)), w_arr.tile((1, 11, 17)), out_arr
+
+    def _emb_app(index, weight, out):
+        out = ntl.sum(weight * (index == weight.offsets(0)), axis=2)  # noqa: F841
+
+    emb_handle = ninetoothed.make(
+        _emb_arr,
+        _emb_app,
+        (Tensor(1), Tensor(2), Tensor(2)),
+        backend="triton",
+        kernel_name=f"kronecker_emb_{uuid.uuid4().hex}",
+        max_num_configs=1,
+    )
+    weight = torch.randn(17, 11, device=device, dtype=torch.float32)
+    index = torch.tensor([0, 7, 16, -3, 17, 99999], device=device, dtype=torch.int64)
+    out_emb = torch.empty((index.shape[0], 11), device=device, dtype=torch.float32)
+    emb_handle(index, weight, out_emb)
+    expected = torch.zeros_like(out_emb)
+    for row_i, idx_v in enumerate(index.tolist()):
+        if 0 <= idx_v < 17:
+            expected[row_i] = weight[idx_v]
+    assert torch.allclose(out_emb, expected)
+
+
+
 
 

@@ -131,7 +131,7 @@ def _ensure_c_compiler() -> None:
             return
 
 
-def _materialize(compilation):
+def _materialize(compilation, *, _allow_row_companion: bool = True):
     from ninetoothed.compiler.runtime import (
         Handle,
         _runtime_wrapper,
@@ -244,7 +244,351 @@ def _materialize(compilation):
             fast_direct_safe=True,
         )
 
+    if _allow_row_companion:
+        _maybe_attach_dynamic_row_vector_fast_path(compilation, handle)
+
     return handle
+
+
+_DYNAMIC_ROW_VECTOR_MAX_EXTENT = 65536
+
+
+def _alias_frontend_extent_symbols(module, alias_map):
+    from collections.abc import Mapping as AbcMapping
+
+    from ninetoothed.ir import AccessMap, IndexExpr
+    from ninetoothed.ir.module import FrontendModule, verify_module
+
+    ordered_old = tuple(sorted(alias_map, key=len, reverse=True))
+
+    def sub_text(text: str) -> str:
+        res = text
+        for old_sym in ordered_old:
+            res = re.sub(
+                rf"(?<!\w){re.escape(old_sym)}(?!\w)",
+                alias_map[old_sym],
+                res,
+            )
+        return res
+
+    def sub_expr(expr):
+        return IndexExpr.parse(sub_text(expr.render()))
+
+    def sub_layout(val):
+        if isinstance(val, IndexExpr):
+            return sub_expr(val)
+        if isinstance(val, AccessMap):
+            return AccessMap(
+                source_indices=tuple(sub_expr(e) for e in val.source_indices),
+                linear_index=sub_expr(val.linear_index),
+                predicate=sub_expr(val.predicate),
+            )
+        if isinstance(val, tuple):
+            return tuple(sub_layout(item) for item in val)
+        if hasattr(val, "__dataclass_fields__"):
+            return replace(
+                val,
+                **{
+                    f_name: sub_layout(getattr(val, f_name))
+                    for f_name in val.__dataclass_fields__
+                },
+            )
+        return val
+
+    def sub_attr_val(val):
+        if isinstance(val, str):
+            return sub_text(val)
+        if isinstance(val, tuple):
+            return tuple(sub_attr_val(item) for item in val)
+        if isinstance(val, list):
+            return [sub_attr_val(item) for item in val]
+        if isinstance(val, AbcMapping):
+            return {k: sub_attr_val(v) for k, v in val.items()}
+        return val
+
+    def sub_attrs(attrs):
+        return {
+            k: v
+            if (k.startswith("jagged_") and k.endswith("_param"))
+            or k
+            in {
+                "source_name",
+                "layout_operations",
+                "custom_tiling",
+                "named_layout",
+            }
+            else sub_attr_val(v)
+            for k, v in dict(attrs).items()
+        }
+
+    new_tensors = tuple(
+        replace(
+            spec,
+            shape=tuple(sub_text(ax) for ax in spec.shape),
+            attrs=sub_attrs(spec.attrs),
+            layout=sub_layout(spec.layout),
+        )
+        for spec in module.tensors
+    )
+
+    def sub_ssa_type(t):
+        return replace(
+            t,
+            shape=tuple(sub_text(ax) for ax in t.shape),
+            attrs=sub_attrs(t.attrs),
+        )
+
+    def sub_ssa_val(v):
+        return replace(v, type=sub_ssa_type(v.type))
+
+    skip_op_keys = {
+        "axis",
+        "target",
+        "dtype",
+        "dtype_ref",
+        "subscript",
+        "callee",
+        "python",
+        "source",
+        "intrinsic",
+        "induction",
+        "iter_args",
+        "indices",
+        "bounds",
+        "inclusive",
+        "preserve_dtype",
+    }
+
+    def sub_block(blk):
+        return replace(
+            blk,
+            args=tuple(sub_ssa_val(a) for a in blk.args),
+            operations=tuple(
+                replace(
+                    op,
+                    results=tuple(sub_ssa_val(r) for r in op.results),
+                    attrs={
+                        k: v if k in skip_op_keys else sub_attr_val(v)
+                        for k, v in dict(op.attrs).items()
+                    },
+                    regions=tuple(sub_block(reg) for reg in op.regions),
+                )
+                for op in blk.operations
+            ),
+        )
+
+    new_inputs = tuple(
+        replace(
+            val,
+            type=replace(
+                val.type,
+                shape=tuple(spec.attrs.get("application_shape", spec.shape)),
+                attrs={
+                    "ndim": spec.ndim,
+                    "constexpr": spec.constexpr,
+                    "jagged_dim": spec.jagged_dim,
+                    "dtype_level": 0,
+                }
+                | dict(spec.attrs),
+            ),
+        )
+        for spec, val in zip(new_tensors, module.program.inputs)
+    )
+    prog_meta = dict(module.program.metadata)
+    if "symbols" in prog_meta:
+        prog_meta["symbols"] = tuple(
+            dict.fromkeys(alias_map.get(s, s) for s in prog_meta["symbols"])
+        )
+
+    new_prog = replace(
+        module.program,
+        inputs=new_inputs,
+        outputs=tuple(sub_ssa_val(o) for o in module.program.outputs),
+        blocks=tuple(sub_block(b) for b in module.program.blocks),
+        metadata=prog_meta,
+    )
+    new_symbols = tuple(s for s in module.symbols if s not in alias_map)
+    new_roles = {
+        k: v for k, v in dict(module.symbol_roles).items() if k not in alias_map
+    }
+    unified = FrontendModule(
+        name=f"{module.name}_nt_rowvec",
+        tensors=new_tensors,
+        program=new_prog,
+        symbols=new_symbols,
+        symbol_roles=new_roles,
+        bindings=dict(module.bindings),
+        parameter_defaults=dict(module.parameter_defaults),
+        named_layout=module.named_layout,
+        meta_domains=dict(module.meta_domains),
+        constexpr_values=dict(module.constexpr_values),
+        source=module.source,
+        version=module.version,
+    )
+    return verify_module(unified)
+
+
+def _maybe_attach_dynamic_row_vector_fast_path(compilation, fallback_handle) -> None:
+    """Attach a JIT row-vector companion when dynamic `-1` tiles differ only in shape symbol names."""
+    try:
+        metadata = getattr(compilation.artifact, "metadata", {})
+        schedule = metadata.get("ssa_schedule", {})
+        reduction = schedule.get("reduction", {})
+        if (
+            reduction.get("mode") != "scalar-fallback"
+            or reduction.get("reason")
+            != "store target does not match the reduction value domain"
+            or not reduction.get("emittable", True)
+        ):
+            return
+
+        request = getattr(compilation, "request", None)
+        frontend = getattr(request, "frontend", None) if request is not None else None
+        abi = compilation.launch_abi
+        if (
+            frontend is None
+            or frontend.named_layout is not None
+            or abi.symbol_constraints
+            or not abi.outputs
+        ):
+            return
+
+        import torch
+        from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+        torch_tensor_type = getattr(torch, "Tensor", None)
+        if not isinstance(torch_tensor_type, type):
+            return
+
+        public_args = tuple(abi.public_args)
+        pos_by_name = {name: idx for idx, name in enumerate(public_args)}
+        if len(pos_by_name) != len(public_args):
+            return
+
+        ranked_specs = [s for s in frontend.tensors if s.ndim > 0 and not s.constexpr]
+        if len(ranked_specs) < 2:
+            return
+        if any(
+            s.jagged_dim is not None
+            or s.layout is None
+            or len(s.layout.levels) != 1
+            or tuple(s.attrs.get("layout_operations", ())) != ("tile",)
+            or s.attrs.get("custom_tiling", True)
+            for s in ranked_specs
+        ):
+            return
+
+        output_set = set(abi.outputs)
+        ref_spec = next(
+            (s for s in ranked_specs if s.name not in output_set and s.ndim >= 2),
+            None,
+        )
+        if ref_spec is None:
+            return
+
+        ref_ndim = ref_spec.ndim
+        ref_src_shape = tuple(str(d) for d in ref_spec.attrs.get("source_shape", ()))
+        if len(ref_src_shape) != ref_ndim or any(
+            not sym.isidentifier()
+            or frontend.symbol_roles.get(sym) != "extent"
+            or sym in frontend.bindings
+            for sym in ref_src_shape
+        ):
+            return
+
+        alias_map = {}
+        aligned_positions = []
+        ref_pos = pos_by_name[ref_spec.name]
+
+        for s in ranked_specs:
+            if s is ref_spec:
+                continue
+            if s.ndim != ref_ndim:
+                return
+            s_src_shape = tuple(str(d) for d in s.attrs.get("source_shape", ()))
+            if len(s_src_shape) != ref_ndim:
+                return
+            for s_sym, r_sym in zip(s_src_shape, ref_src_shape):
+                if s_sym == r_sym:
+                    continue
+                if (
+                    not s_sym.isidentifier()
+                    or frontend.symbol_roles.get(s_sym) != "extent"
+                    or s_sym in frontend.bindings
+                    or s_sym in alias_map
+                ):
+                    return
+                alias_map[s_sym] = r_sym
+            aligned_positions.append(pos_by_name[s.name])
+
+        if not alias_map or not aligned_positions:
+            return
+
+        unified_frontend = _alias_frontend_extent_symbols(frontend, alias_map)
+        vec_request = replace(
+            request,
+            frontend=unified_frontend,
+            kernel_name=f"{compilation.artifact.kernel_name}_nt_rowvec",
+        )
+        vec_compilation = DEFAULT_COMPILER.compile(vec_request)
+        vec_red = (
+            vec_compilation.artifact.metadata.get("ssa_schedule", {}).get(
+                "reduction", {}
+            )
+        )
+        if vec_red.get("mode") != "row-vector":
+            return
+
+        extent_sym = str(vec_red.get("extent", ""))
+        if extent_sym not in ref_src_shape:
+            return
+        red_axis = ref_src_shape.index(extent_sym)
+        limit = min(
+            _DYNAMIC_ROW_VECTOR_MAX_EXTENT,
+            int(
+                vec_compilation.artifact.metadata.get("vector_numel_limit")
+                or _DYNAMIC_ROW_VECTOR_MAX_EXTENT
+            ),
+        )
+
+        vec_handle = _materialize(vec_compilation, _allow_row_companion=False)
+        vec_launch = vec_handle._launch
+        fallback_launch = fallback_handle._launch
+        n_public = len(public_args)
+        aligned_positions_tuple = tuple(aligned_positions)
+
+        ns = {
+            "_Tensor": torch_tensor_type,
+            "_vec_launch": vec_launch,
+            "_fallback_launch": fallback_launch,
+        }
+        guard_conds = [
+            f"type(args[{ref_pos}]) is _Tensor",
+            f"len(sh_ref := args[{ref_pos}].shape) == {ref_ndim}",
+            f"0 < sh_ref[{red_axis}] <= {limit}",
+        ]
+        for p in aligned_positions_tuple:
+            guard_conds.append(f"type(args[{p}]) is _Tensor")
+            guard_conds.append(f"args[{p}].shape == sh_ref")
+
+        src = (
+            "def dual_launch(*args, **kwargs):\n"
+            f"    if not kwargs and len(args) == {n_public} and ({' and '.join(guard_conds)}):\n"
+            "        return _vec_launch(*args)\n"
+            "    return _fallback_launch(*args, **kwargs)\n"
+        )
+        exec(compile(src, "<ninetoothed-triton-rowvec-dual>", "exec"), ns)
+        dual_launch = ns["dual_launch"]
+        if hasattr(fallback_launch, "_ninetoothed_prepare"):
+            dual_launch._ninetoothed_prepare = fallback_launch._ninetoothed_prepare
+        if hasattr(fallback_launch, "_ninetoothed_invoke_prepared"):
+            dual_launch._ninetoothed_invoke_prepared = (
+                fallback_launch._ninetoothed_invoke_prepared
+            )
+        fallback_handle._row_vector_companion = vec_handle
+        fallback_handle._launch = dual_launch
+    except Exception:  # noqa: BLE001
+        return
 
 
 _DIRECT_PLAN_CACHE_SIZE = 8
@@ -294,7 +638,12 @@ def _build_fast_triton_preprocessor(
     abi = compilation.launch_abi
     specs = tuple(getattr(compilation.kernel, "tensors", ()) or ())
 
-    if abi.named_layout is not None or abi.symbol_constraints:
+    if abi.named_layout is not None:
+        return None
+
+    if any(
+        "symbol" not in constraint for constraint in (abi.symbol_constraints or ())
+    ):
         return None
 
     if any("named_layout" in (getattr(spec, "attrs", None) or {}) for spec in specs):
@@ -391,6 +740,42 @@ def _build_fast_triton_preprocessor(
         )
 
     tensor_pos_set = {rule[0] for rule in tensor_rules}
+    constraint_checks = []
+    for constraint in abi.symbol_constraints or ():
+        obs_list = tuple(constraint.get("bindings", ()))
+        if not obs_list:
+            continue
+        obs_exprs = []
+        for obs in obs_list:
+            t_name = obs.get("tensor")
+            kind = obs.get("kind")
+            dim = obs.get("dim")
+            if (
+                t_name not in pos_by_name
+                or pos_by_name[t_name] not in tensor_pos_set
+                or kind not in {"shape", "stride"}
+                or not isinstance(dim, int)
+            ):
+                return None
+            t_pos = pos_by_name[t_name]
+            t_ndim = next(r[1] for r in tensor_rules if r[0] == t_pos)
+            if not (0 <= dim < t_ndim):
+                return None
+            obs_exprs.append(
+                f"sh_{t_pos}[{dim}]"
+                if kind == "shape"
+                else f"a_{t_pos}.stride()[{dim}]"
+            )
+        fixed_val = constraint.get("value")
+        if fixed_val is not None:
+            try:
+                fixed_int = int(fixed_val)
+            except (TypeError, ValueError):
+                return None
+            constraint_checks.append(f"{obs_exprs[0]} != {fixed_int}")
+        for other_expr in obs_exprs[1:]:
+            constraint_checks.append(f"{other_expr} != {obs_exprs[0]}")
+
     empty_names = abi.outputs or tuple(
         binding.source
         for binding in abi.kernel_args
@@ -542,6 +927,10 @@ def _build_fast_triton_preprocessor(
             lines.append(f"    if a_{idx}.device != dev_0:")
             lines.append("        return None")
             key_exprs.extend((f"sh_{idx}", f"a_{idx}.stride()", f"dt_{idx}"))
+
+    for c_chk in constraint_checks:
+        lines.append(f"    if {c_chk}:")
+        lines.append("        return None")
 
     for idx in scalar_positions:
         lines.append(f"    sc_{idx} = args[{idx}]")
