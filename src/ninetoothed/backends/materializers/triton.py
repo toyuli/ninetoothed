@@ -1138,11 +1138,21 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
 
             if getattr(kernel, "pre_run_hooks", None) or getattr(kernel, "debug", False):
                 return None
+            def _hook_has_callbacks(hook):
+                if hook is None:
+                    return False
+                calls = getattr(hook, "calls", None)
+                if isinstance(calls, list):
+                    return bool(calls)
+                return bool(hook)
+
+            enter_hook_obj = knobs.runtime.launch_enter_hook
+            exit_hook_obj = knobs.runtime.launch_exit_hook
             if (
                 knobs.runtime.debug
                 or knobs.compilation.instrumentation_mode
-                or bool(knobs.runtime.launch_enter_hook)
-                or bool(knobs.runtime.launch_exit_hook)
+                or _hook_has_callbacks(enter_hook_obj)
+                or _hook_has_callbacks(exit_hook_obj)
             ):
                 return None
 
@@ -1218,14 +1228,34 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                 "_fallback": fallback_fn,
                 "_Tensor": torch.Tensor,
                 "_MISSING": object(),
+                "_orig_enter_hook": enter_hook_obj,
+                "_orig_exit_hook": exit_hook_obj,
             }
-            outer_conds = [
-                "dev == _exp_dev",
-                "not _knobs_rt.launch_enter_hook",
-                "not _knobs_rt.launch_exit_hook",
-                "not _knobs_rt.debug",
-                "not _knobs_comp.instrumentation_mode",
-            ]
+            outer_conds = ["dev == _exp_dev"]
+            enter_calls = getattr(enter_hook_obj, "calls", None)
+            if isinstance(enter_calls, list):
+                ns["_enter_calls"] = enter_calls
+                outer_conds.append(
+                    "_knobs_rt.launch_enter_hook is _orig_enter_hook and not _enter_calls"
+                )
+            else:
+                outer_conds.append("_knobs_rt.launch_enter_hook is None")
+
+            exit_calls = getattr(exit_hook_obj, "calls", None)
+            if isinstance(exit_calls, list):
+                ns["_exit_calls"] = exit_calls
+                outer_conds.append(
+                    "_knobs_rt.launch_exit_hook is _orig_exit_hook and not _exit_calls"
+                )
+            else:
+                outer_conds.append("_knobs_rt.launch_exit_hook is None")
+
+            outer_conds.extend(
+                (
+                    "not _knobs_rt.debug",
+                    "not _knobs_comp.instrumentation_mode",
+                )
+            )
             used_globals = getattr(kernel, "used_global_vals", None) or {}
             for g_idx, ((g_name, _), (g_val, g_dict)) in enumerate(
                 used_globals.items()

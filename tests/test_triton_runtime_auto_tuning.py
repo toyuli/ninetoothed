@@ -1633,6 +1633,20 @@ def test_triton_compiled_kernel_fast_launcher_and_hook_fallback(device, monkeypa
     except ImportError:
         return
 
+    enter_hook = getattr(knobs.runtime, "launch_enter_hook", None)
+    enter_calls = getattr(enter_hook, "calls", None)
+    if isinstance(enter_calls, list):
+        chain_events = []
+        cb = lambda _meta: chain_events.append("chain_entered")  # noqa: E731
+        enter_calls.append(cb)
+        try:
+            chain_out = torch.empty_like(a)
+            assert handle(a, b, chain_out) is chain_out
+            assert torch.allclose(chain_out, a + b)
+            assert chain_events
+        finally:
+            enter_calls.remove(cb)
+
     hook_events = []
     monkeypatch.setattr(
         knobs.runtime,
