@@ -41,7 +41,7 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
 
     loop_products = (
         any(op.opcode == "scf.for" for op in all_ops)
-        and sum(op.opcode in ("linalg.dot", "linalg.matmul") for op in all_ops) >= 2
+        and sum(op.opcode in ("linalg.dot", "linalg.matmul") for op in all_ops) >= 1
     )
     reduction_count = sum(op.opcode.startswith("reduce.") for op in all_ops)
     broadcast_reduction = reduction_count >= 1 and any(

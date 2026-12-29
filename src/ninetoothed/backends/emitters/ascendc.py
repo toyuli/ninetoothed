@@ -202,7 +202,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 context,
                 self,
                 storage=storage,
-                budget=184 * 1024,
+                budget=ASCENDC_TILE_ARENA_BUDGET,
                 inline_elementwise=True,
             )
         except ValueError as error:
@@ -226,7 +226,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 "bytes": arena_bytes[0],
                 "estimated_storage_bytes": plan.scratch_bytes,
                 "logical_tasks": plan.tasks,
-                "budget": 184 * 1024,
+                "budget": ASCENDC_TILE_ARENA_BUDGET,
                 "nonoverlap_guard": nonoverlap_guard,
             }
 
@@ -347,6 +347,9 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         if selected is not None:
             plan, guard, arena = selected
             logical = allocate_private_symbol("nt_scalar_task", body, *names)
+            tchunk = allocate_private_symbol("nt_tchunk", body, *names, logical)
+            tstart = allocate_private_symbol("nt_tstart", body, *names, logical, tchunk)
+            tend = allocate_private_symbol("nt_tend", body, *names, logical, tchunk, tstart)
             tiled = plan.body.replace("GetBlockIdx()", logical)
             else_clause = (
                 f"}} else if ({block_id} == 0 && GetSubBlockIdx() == 0) {{\n"
@@ -358,7 +361,12 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             task_body = (
                 f"if ({guard}) {{\n"
                 + common.indent_block("\n".join(arena), "    ")
-                + f"\n    for (int64_t {logical}={lower}; {logical}<({plan.tasks}); {logical} += {step}) {{\n"
+                + f"\n    int64_t {tchunk} = ((({plan.tasks}) + {step} - 1) / {step});"
+                + f"\n    if ({tchunk} < 1) {{ {tchunk} = 1; }}"
+                + f"\n    int64_t {tstart} = {lower} * {tchunk};"
+                + f"\n    int64_t {tend} = {tstart} + {tchunk};"
+                + f"\n    if ({tend} > ({plan.tasks})) {{ {tend} = ({plan.tasks}); }}"
+                + f"\n    for (int64_t {logical}={tstart}; {logical}<{tend}; {logical} += 1) {{\n"
                 + common.indent_block(tiled, "        ")
                 + "\n    }\n"
                 + else_clause
@@ -367,23 +375,41 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             can_parallel = allocate_private_symbol("nt_can_parallel", body, *names)
             loop_lower = allocate_private_symbol("nt_loop_lower", body, *names)
             loop_step = allocate_private_symbol("nt_loop_step", body, *names)
+            echunk = allocate_private_symbol("nt_echunk", body, *names)
+            estart = allocate_private_symbol("nt_estart", body, *names)
+            eend = allocate_private_symbol("nt_eend", body, *names)
             task_body = (
                 f"bool {can_parallel} = ({nonoverlap_guard});\n"
                 f"if (!{can_parallel} && ({block_id} != 0 || GetSubBlockIdx() != 0)) {{ return; }}\n"
                 f"int64_t {loop_lower} = {can_parallel} ? {block_id} : 0;\n"
                 f"int64_t {loop_step} = {can_parallel} ? {step} : 1;\n"
-                f"for (int64_t {self.index_name}={loop_lower}; {self.index_name}<({total}); "
-                f"{self.index_name} += {loop_step}) {{\n{common.indent_block(body, '    ')}\n}}"
+                f"int64_t {echunk} = ((({total}) + {loop_step} - 1) / {loop_step});\n"
+                f"if ({can_parallel} && ({total}) > 128) {{ {echunk} = (({echunk} + 127) / 128) * 128; }}\n"
+                f"if ({echunk} < 1) {{ {echunk} = 1; }}\n"
+                f"int64_t {estart} = {loop_lower} * {echunk};\n"
+                f"int64_t {eend} = {estart} + {echunk};\n"
+                f"if ({eend} > ({total})) {{ {eend} = ({total}); }}\n"
+                f"for (int64_t {self.index_name}={estart}; {self.index_name}<{eend}; "
+                f"{self.index_name} += 1) {{\n{common.indent_block(body, '    ')}\n}}"
             )
         else:
             task_body = serial_fallback
 
+        raw_task_body = task_body
+        task_body = _inject_ascendc_dma_line_caches(
+            context,
+            self,
+            task_body,
+            nonoverlap_guard=nonoverlap_guard,
+            reserved_names=(*names, *gm.values(), stream, block_id),
+        )
+
         support = "\n\n".join(
             (
-                _ascendc_support(context, task_body),
+                _ascendc_support(context, raw_task_body),
                 render_int32_cast_support("__aicore__ inline"),
                 render_c_type_support(
-                    task_body,
+                    raw_task_body,
                     "__aicore__ inline",
                     cast_conversions={"float": "nt_to_float(value)"},
                 ),
@@ -488,7 +514,7 @@ def _ascendc_scalar_tile_storage(slots):
 
     size = (size + 31) // 32 * 32
 
-    if size > 192 * 1024 - 256:
+    if size > ASCENDC_TILE_ARENA_BUDGET:
         raise ValueError("Aligned scalar tile storage exceeds the UB budget.")
     return [
         "TPipe nt_tile_pipe;",
@@ -554,8 +580,160 @@ DEFAULT_ASCENDC_BLOCK_DIM = 48
 # 910B2(dav-c220) 为 24 AIC / 48 AIV，AIV_ONLY kernel 在 AIV 上执行，
 # 故取物理 AIV 数作默认块数；多余块只会排队，且内核用 GetBlockNum() 自洽，
 # 不会出现"块数不符→漏算"。可用 NINETOOTHED_ASCENDC_BLOCK_DIM 覆盖。
-MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK = 4096
-MIN_TILE_UNITS_PER_ASCENDC_BLOCK = 8
+MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK = 256
+MIN_TILE_UNITS_PER_ASCENDC_BLOCK = 1
+ASCENDC_TILE_ARENA_BUDGET = 176 * 1024
+ASCENDC_DMA_CACHE_UB_BASE = 176 * 1024
+ASCENDC_DMA_CACHE_LINE_BYTES = 512
+ASCENDC_DMA_CACHE_MAX_SLOTS = 30
+
+
+def _ascendc_physical_span_expr(info) -> str | None:
+    if info is None or info.ndim == 0:
+        return None
+
+    attrs = info.attrs or {}
+
+    if attrs.get("jagged_offsets_param") or attrs.get("jagged_dim") is not None:
+        return None
+
+    shape = tuple(
+        map(str, attrs.get("source_shape") or info.source_shape or info.shape)
+    )
+    strides = tuple(map(str, info.source_strides or attrs.get("source_strides", ())))
+
+    if not shape or attrs.get("source_ndim", len(shape)) != len(shape):
+        return None
+
+    if any(not re.fullmatch(r"[A-Za-z_]\w*|\d+", axis) for axis in shape):
+        return None
+
+    if strides:
+        if len(strides) != len(shape):
+            return None
+
+        terms = [
+            f"(((int64_t)({axis}) - 1) * (int64_t)({stride}))"
+            for axis, stride in zip(shape, strides)
+        ]
+
+        return c_integer_expr("1 + " + " + ".join(terms))
+
+    return c_integer_expr(" * ".join(f"((int64_t)({axis}))" for axis in shape))
+
+
+def _inject_ascendc_dma_line_caches(
+    context: ModuleRenderContext,
+    target: AscendCTarget,
+    task_body: str,
+    *,
+    nonoverlap_guard: str,
+    reserved_names: tuple[str, ...],
+) -> str:
+    """Coalesce scalar GM DMA into 512B UB read-ahead and write-combining lines."""
+    if nonoverlap_guard == "false":
+        return task_body
+
+    has_indexed_store = any(
+        store.attrs.get("source")
+        or store.attrs.get("indices")
+        or (len(store.operands) >= 2 and store.operands[1] not in context.outputs)
+        for store in context.stores
+    )
+
+    used_syms = list(reserved_names)
+    slot_idx = 0
+    init_lines: list[str] = []
+    flush_lines: list[str] = []
+    rewritten = task_body
+    guard_sym = allocate_private_symbol("nt_dma_safe", rewritten, *used_syms)
+    used_syms.append(guard_sym)
+
+    for name in context.variables:
+        if slot_idx >= ASCENDC_DMA_CACHE_MAX_SLOTS:
+            break
+
+        if name in context.outputs:
+            continue
+
+        info = context.tensors.get(name)
+        span_expr = _ascendc_physical_span_expr(info)
+
+        if span_expr is None:
+            continue
+
+        pattern = re.compile(rf"\bnt_scalar_load\(\s*{re.escape(name)}\s*,")
+
+        if not pattern.search(rewritten):
+            continue
+
+        ub_off = ASCENDC_DMA_CACHE_UB_BASE + slot_idx * ASCENDC_DMA_CACHE_LINE_BYTES
+        slot_idx += 1
+        rc_sym = allocate_private_symbol(f"nt_rc_{name}", rewritten, *used_syms)
+        used_syms.append(rc_sym)
+        norm_dt = _normalize_dtype(info.dtype)
+
+        if norm_dt == "bfloat16":
+            init_lines.append(
+                f"NtReadCache<uint16_t, {ub_off}u> {rc_sym}; "
+                f"{rc_sym}.init((const __gm__ uint16_t *){name}, {guard_sym} ? ({span_expr}) : 0);"
+            )
+            rewritten = pattern.sub(f"nt_rc_bfloat16_load({rc_sym},", rewritten)
+        else:
+            c_dt = target.type_name(info.dtype)
+            init_lines.append(
+                f"NtReadCache<{c_dt}, {ub_off}u> {rc_sym}; "
+                f"{rc_sym}.init({name}, {guard_sym} ? ({span_expr}) : 0);"
+            )
+            rewritten = pattern.sub(f"{rc_sym}.load(", rewritten)
+
+    if not has_indexed_store:
+        for name in context.outputs:
+            if slot_idx >= ASCENDC_DMA_CACHE_MAX_SLOTS:
+                break
+
+            if name in context.variables:
+                continue
+
+            info = context.tensors.get(name)
+            span_expr = _ascendc_physical_span_expr(info)
+
+            if span_expr is None:
+                continue
+
+            pattern = re.compile(rf"\bnt_scalar_store\(\s*{re.escape(name)}\s*,")
+
+            if not pattern.search(rewritten):
+                continue
+
+            ub_off = ASCENDC_DMA_CACHE_UB_BASE + slot_idx * ASCENDC_DMA_CACHE_LINE_BYTES
+            slot_idx += 1
+            wc_sym = allocate_private_symbol(f"nt_wc_{name}", rewritten, *used_syms)
+            used_syms.append(wc_sym)
+            norm_dt = _normalize_dtype(info.dtype)
+
+            if norm_dt == "bfloat16":
+                init_lines.append(
+                    f"NtWriteCombine<uint16_t, {ub_off}u> {wc_sym}; "
+                    f"{wc_sym}.init((__gm__ uint16_t *){name}, {guard_sym});"
+                )
+                rewritten = pattern.sub(f"nt_wc_bfloat16_store({wc_sym},", rewritten)
+            else:
+                c_dt = target.type_name(info.dtype)
+                init_lines.append(
+                    f"NtWriteCombine<{c_dt}, {ub_off}u> {wc_sym}; "
+                    f"{wc_sym}.init({name}, {guard_sym});"
+                )
+                rewritten = pattern.sub(f"nt_wc_scalar_store({wc_sym},", rewritten)
+
+            flush_lines.append(f"{wc_sym}.flush();")
+
+    if not init_lines:
+        return task_body
+
+    parts = [f"bool {guard_sym} = ({nonoverlap_guard});", *init_lines, rewritten, *flush_lines]
+
+    return "\n".join(parts)
 
 
 def _eval_integer_node(node) -> int | None:
@@ -783,6 +961,118 @@ template<class T> __aicore__ inline void nt_dma_store(__gm__ T* base, int64_t in
 }
 
 template <class T> struct _nt_value_cast;
+template <class T, uint32_t UB_OFF>
+struct NtReadCache {
+    static constexpr int64_t LINE_ELEMS = (int64_t)(512 / sizeof(T));
+    const __gm__ T* base;
+    __ubuf__ const T* ub_ptr;
+    int64_t limit;
+    int64_t tag;
+    int64_t count;
+    __aicore__ inline void init(const __gm__ T* ptr, int64_t lim) {
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        base = ptr;
+        ub_ptr = (__ubuf__ const T *)line.GetPhyAddr();
+        limit = lim;
+        tag = -1;
+        count = 0;
+    }
+    __aicore__ inline T load(int64_t index) {
+        uint64_t rel = (uint64_t)(index - tag);
+        if (rel < (uint64_t)count) {
+            return ub_ptr[rel];
+        }
+        if (index < 0 || index >= limit) {
+            return nt_dma_load(base, index);
+        }
+        int64_t start = index & ~(LINE_ELEMS - 1);
+        int64_t n = limit - start;
+        if (n > LINE_ELEMS) { n = LINE_ELEMS; }
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        GlobalTensor<uint8_t> gm;
+        gm.SetGlobalBuffer((__gm__ uint8_t *)(base + start));
+        DataCopyExtParams copy{1, (uint32_t)(n * sizeof(T)), 0, 0, 0};
+        DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+        SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
+        DataCopyPad(line, gm, copy, pad);
+        SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
+        asm volatile("" ::: "memory");
+        tag = start;
+        count = n;
+        return ub_ptr[index - start];
+    }
+};
+template <uint32_t UB_OFF>
+__aicore__ inline NtBFloat16 nt_rc_bfloat16_load(NtReadCache<uint16_t, UB_OFF>& rc, int64_t index) {
+    NtBFloat16 result;
+    result.bits = rc.load(index);
+    return result;
+}
+template <class T, uint32_t UB_OFF>
+struct NtWriteCombine {
+    static constexpr int64_t LINE_ELEMS = (int64_t)(512 / sizeof(T));
+    __gm__ T* base;
+    __ubuf__ T* ub_ptr;
+    bool enabled;
+    int64_t start;
+    int64_t count;
+    __aicore__ inline void init(__gm__ T* ptr, bool en) {
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        base = ptr;
+        ub_ptr = (__ubuf__ T *)line.GetPhyAddr();
+        enabled = en;
+        start = 0;
+        count = 0;
+    }
+    __aicore__ inline void flush() {
+        if (count <= 0) { return; }
+        asm volatile("" ::: "memory");
+        SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        GlobalTensor<uint8_t> gm;
+        gm.SetGlobalBuffer((__gm__ uint8_t *)(base + start));
+        DataCopyExtParams copy{1, (uint32_t)(count * sizeof(T)), 0, 0, 0};
+        DataCopyPad(gm, line, copy);
+        SetFlag<HardEvent::MTE3_S>(0); WaitFlag<HardEvent::MTE3_S>(0);
+        count = 0;
+    }
+    __aicore__ inline void store(int64_t index, T value) {
+        if (!enabled || index < 0) {
+            flush();
+            nt_dma_store(base, index, value);
+            return;
+        }
+        if (count == 0) {
+            start = index;
+            ub_ptr[0] = value;
+            count = 1;
+            return;
+        }
+        if (index == start + count && count < LINE_ELEMS) {
+            ub_ptr[count] = value;
+            count += 1;
+            if (count == LINE_ELEMS) { flush(); }
+            return;
+        }
+        if (index >= start && index < start + count) {
+            ub_ptr[index - start] = value;
+            return;
+        }
+        flush();
+        start = index;
+        ub_ptr[0] = value;
+        count = 1;
+    }
+};
+template <class T, uint32_t UB_OFF, class V>
+__aicore__ inline void nt_wc_scalar_store(NtWriteCombine<T, UB_OFF>& wc, int64_t index, V value) {
+    wc.store(index, _nt_value_cast<T>::apply(value));
+}
+template <uint32_t UB_OFF, class V>
+__aicore__ inline void nt_wc_bfloat16_store(NtWriteCombine<uint16_t, UB_OFF>& wc, int64_t index, V value) {
+    NtBFloat16 result((float)value);
+    wc.store(index, result.bits);
+}
 template <class T> __aicore__ inline T nt_scalar_load(const __gm__ T *base, int64_t index) {
     return nt_dma_load(base, index);
 }
