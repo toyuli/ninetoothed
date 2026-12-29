@@ -359,7 +359,6 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
     int64_t {block_num} = (int64_t)GetBlockNum();
     if ({block_num} < 1) {{ {block_num} = 1; }}
 """
-            # 不再对 subblock 早退：AIV 子块也参与，覆盖由 GetBlockIdx/GetBlockNum 自洽保证
             block_guard = "// block-partitioned execution"
         else:
             block_id = "0"
@@ -414,13 +413,31 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             scalar_multi_body = (
                 f"int64_t {echunk} = ((({total}) + {loop_step} - 1) / {loop_step});\n"
                 f"if ({can_parallel} && ({total}) > 2048) {{ {echunk} = (({echunk} + 511) / 512) * 512; }}\n"
-                f"else if ({can_parallel} && ({total}) > 128) {{ {echunk} = (({echunk} + 127) / 128) * 128; }}\n"
+                f"else if ({can_parallel} && ({total}) > 16) {{ {echunk} = (({echunk} + 15) / 16) * 16; }}\n"
                 f"if ({echunk} < 1) {{ {echunk} = 1; }}\n"
                 f"int64_t {estart} = {loop_lower} * {echunk};\n"
                 f"int64_t {eend} = {estart} + {echunk};\n"
                 f"if ({eend} > ({total})) {{ {eend} = ({total}); }}\n"
                 f"for (int64_t {self.index_name}={estart}; {self.index_name}<{eend}; "
                 f"{self.index_name} += 1) {{\n{common.indent_block(body, '    ')}\n}}"
+            )
+            scalar_multi_body = _inject_ascendc_dma_line_caches(
+                context,
+                self,
+                scalar_multi_body,
+                nonoverlap_guard=can_parallel,
+                reserved_names=(
+                    *names,
+                    *gm.values(),
+                    stream,
+                    block_id,
+                    can_parallel,
+                    loop_lower,
+                    loop_step,
+                    echunk,
+                    estart,
+                    eend,
+                ),
             )
             vec_fast = try_render_ascendc_vector_fast_path(
                 context,
@@ -487,14 +504,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     "}"
                 )
 
-        raw_task_body = task_body
-        task_body = _inject_ascendc_dma_line_caches(
-            context,
-            self,
-            task_body,
-            nonoverlap_guard=nonoverlap_guard,
-            reserved_names=(*names, *gm.values(), stream, block_id),
-        )
+        raw_task_body = body + "\n" + task_body
 
         support = "\n\n".join(
             (
@@ -693,7 +703,9 @@ def _select_ascendc_dma_line_bytes(num_slots: int, *, has_dot: bool = False) -> 
     return 512
 
 
-def _ascendc_physical_span_expr(info) -> str | None:
+def _ascendc_physical_span_expr(
+    info, *, bound_syms: frozenset[str] | None = None
+) -> str | None:
     if info is None or info.ndim == 0:
         return None
 
@@ -710,7 +722,10 @@ def _ascendc_physical_span_expr(info) -> str | None:
     if not shape or attrs.get("source_ndim", len(shape)) != len(shape):
         return None
 
-    if any(not re.fullmatch(r"[A-Za-z_]\w*|\d+", axis) for axis in shape):
+    def _bound(tok: str) -> bool:
+        return tok.isdecimal() or not bound_syms or tok in bound_syms
+
+    if any(not re.fullmatch(r"[A-Za-z_]\w*|\d+", axis) or not _bound(axis) for axis in shape):
         return None
 
     if strides:
@@ -720,9 +735,10 @@ def _ascendc_physical_span_expr(info) -> str | None:
         terms = [
             f"(((int64_t)({axis}) - 1) * (int64_t)({stride}))"
             for axis, stride in zip(shape, strides)
+            if _bound(stride)
         ]
 
-        return c_integer_expr("1 + " + " + ".join(terms))
+        return c_integer_expr("1 + " + " + ".join(terms)) if terms else "1"
 
     return c_integer_expr(" * ".join(f"((int64_t)({axis}))" for axis in shape))
 
@@ -743,6 +759,7 @@ def _inject_ascendc_dma_line_caches(
         _is_unsafe_indexed_store(store, context) for store in context.stores
     )
 
+    bound_syms = frozenset((*context.variables, *context.outputs, *context.shape_params))
     ro_candidates: list[tuple[str, Any, str, re.Pattern[str]]] = []
 
     for name in context.variables:
@@ -750,7 +767,7 @@ def _inject_ascendc_dma_line_caches(
             continue
 
         info = context.tensors.get(name)
-        span_expr = _ascendc_physical_span_expr(info)
+        span_expr = _ascendc_physical_span_expr(info, bound_syms=bound_syms)
 
         if span_expr is None:
             continue
@@ -771,7 +788,7 @@ def _inject_ascendc_dma_line_caches(
                 continue
 
             info = context.tensors.get(name)
-            span_expr = _ascendc_physical_span_expr(info)
+            span_expr = _ascendc_physical_span_expr(info, bound_syms=bound_syms)
 
             if span_expr is None:
                 continue
@@ -1122,6 +1139,11 @@ def _ascendc_block_dim(
     if nonoverlap_guard == "false":
         return 1, "rejected:unguarded-overlap", 1, 0
 
+    has_dot = any(
+        operation.opcode in {"linalg.dot", "linalg.matmul"}
+        for block in context.kernel.ssa.blocks
+        for operation in _walk_ops(block.operations)
+    )
     has_per_index_reduction = plan is None and any(
         operation.opcode.startswith("reduce.")
         or operation.opcode in {"linalg.dot", "linalg.matmul", "scf.for"}
@@ -1145,7 +1167,8 @@ def _ascendc_block_dim(
         if cap <= 1:
             return 1, f"static-cap:{source}", 1, 0
 
-        return 1, f"dynamic:{source}:min={minimum}", cap, minimum
+        dyn_min = 64 if (plan is None and not has_per_index_reduction) else minimum
+        return 1, f"dynamic:{source}:min={dyn_min}", cap, dyn_min
 
     if units <= 0:
         return 1, "unknown-work", 1, 0

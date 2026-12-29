@@ -33,9 +33,19 @@ def dense_staging_memory_guard(
     input_names = tuple(dict.fromkeys(inputs))
     output_names = tuple(dict.fromkeys(outputs))
     names = tuple(dict.fromkeys((*input_names, *output_names)))
+    bound_syms = frozenset(
+        (
+            *getattr(context, "variables", ()),
+            *getattr(context, "outputs", ()),
+            *getattr(context, "shape_params", ()),
+        )
+    )
     spans = {}
     terms = []
     maximum = "~((uintptr_t)0)"
+
+    def _is_bound(token: str) -> bool:
+        return token.isdecimal() or not bound_syms or token in bound_syms
 
     for name in names:
         info = context.tensors.get(name)
@@ -64,7 +74,10 @@ def dense_staging_memory_guard(
             or attrs.get("jagged_offsets_param")
             or attrs.get("jagged_dim") is not None
             or width is None
-            or any(not re.fullmatch(r"[A-Za-z_]\w*|\d+", axis) for axis in shape)
+            or any(
+                not re.fullmatch(r"[A-Za-z_]\w*|\d+", axis) or not _is_bound(axis)
+                for axis in shape
+            )
             or (strides and len(strides) != len(shape))
         ):
             return "false"
@@ -84,6 +97,9 @@ def dense_staging_memory_guard(
 
         if strides and (dense_inputs or name in output_names):
             for axis, stride in enumerate(strides):
+                if not _is_bound(stride):
+                    terms.append(f"(({shape[axis]}) == 1)")
+                    continue
                 trailing = " * ".join(f"({n})" for n in shape[axis + 1 :]) or "1"
                 terms.append(f"(({shape[axis]}) == 1 || ({stride}) == ({trailing}))")
         elif strides:
@@ -92,6 +108,9 @@ def dense_staging_memory_guard(
             size = f"{width}ULL"
 
             for axis, stride in zip(shape, strides):
+                if not _is_bound(stride):
+                    terms.append(f"(({axis}) == 1)")
+                    continue
                 scaled = f"((uintptr_t)({stride}) * {width}ULL)"
                 terms.extend(
                     (
