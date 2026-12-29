@@ -459,6 +459,34 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         else:
             task_body = serial_fallback
 
+        if multi_block and nonoverlap_guard != "false":
+            from ninetoothed.backends.emitters.ascendc_row_vector import (
+                try_render_ascendc_row_reduction_fast_path,
+            )
+
+            rv_can_par = allocate_private_symbol("nt_rv_par", task_body, *names)
+            rv_fast = try_render_ascendc_row_reduction_fast_path(
+                context,
+                nonoverlap_guard=nonoverlap_guard,
+                can_parallel_sym=rv_can_par,
+                block_id=lower,
+                block_step=step,
+                reserved_names=(
+                    *names,
+                    *gm.values(),
+                    stream,
+                    block_id,
+                    rv_can_par,
+                ),
+            )
+            if rv_fast is not None:
+                task_body = (
+                    f"bool {rv_can_par} = ({nonoverlap_guard});\n"
+                    f"{rv_fast} else {{\n"
+                    f"{common.indent_block(task_body, '    ')}\n"
+                    "}"
+                )
+
         raw_task_body = task_body
         task_body = _inject_ascendc_dma_line_caches(
             context,

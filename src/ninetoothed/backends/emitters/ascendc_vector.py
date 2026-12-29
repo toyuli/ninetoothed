@@ -196,6 +196,7 @@ def try_render_ascendc_vector_fast_path(
     cmp_producers: dict[str, tuple[str, str, str]] = {}
     bool_vec_values: set[str] = set()
     bool_consts: dict[str, bool] = {}
+    dtype_consts: set[str] = set()
 
     used_syms = list(reserved_names)
 
@@ -217,6 +218,20 @@ def try_render_ascendc_vector_fast_path(
             scalar_decls.append(f"float {s_sym} = nt_to_float({iname});")
             scalar_exprs[iname] = s_sym
 
+    for spec in context.kernel.tensors:
+        if spec.name in vec_values or spec.name in scalar_exprs or spec.name in nd_output_set:
+            continue
+        if (
+            spec.ndim == 0
+            and spec.value is not None
+            and not isinstance(spec.value, bool)
+            and isinstance(spec.value, (int, float))
+            and math.isfinite(float(spec.value))
+        ):
+            s_sym = fresh_sym(f"nt_vs_{spec.name}")
+            scalar_decls.append(f"float {s_sym} = {_c_f32_literal(float(spec.value))};")
+            scalar_exprs[spec.name] = s_sym
+
     # Pre-validate all operations and classify each SSA result
     planned_steps: list[tuple[str, str, tuple[Any, ...]]] = []
     store_sources: dict[str, str] = {}
@@ -232,6 +247,11 @@ def try_render_ascendc_vector_fast_path(
 
     for op in operations:
         code = op.opcode
+        if code == "dtype.constant":
+            if len(op.results) == 1:
+                dtype_consts.add(op.results[0].name)
+            continue
+
         if code == "mem.store":
             if (
                 op.attrs.get("source")
@@ -289,7 +309,9 @@ def try_render_ascendc_vector_fast_path(
             continue
 
         if code in {"tensor.cast", "arith.cast"}:
-            if len(op.operands) != 1 or not is_num(op.operands[0]):
+            if len(op.operands) not in {1, 2} or not is_num(op.operands[0]):
+                return None
+            if len(op.operands) == 2 and op.operands[1] not in dtype_consts:
                 return None
             raw_dt = op.attrs.get("dtype") or op.results[0].type.dtype
             if raw_dt is None:

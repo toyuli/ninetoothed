@@ -4882,6 +4882,13 @@ def _coords_from_linear(
 ) -> tuple[str, ...]:
     if not axes:
         return ()
+    if target.backend.value == "ascendc" and len(axes) > 1:
+        non_unit = [dim for dim, ax in enumerate(axes) if ax.strip() != "1"]
+        if not non_unit:
+            return ("0",) * len(axes)
+        if len(non_unit) == 1:
+            idx_expr = _target_index_expr(target, index)
+            return tuple("0" if ax.strip() == "1" else idx_expr for ax in axes)
     return tuple(
         _axis_offset_expr(axes, dim, index, target) for dim in range(len(axes))
     )
