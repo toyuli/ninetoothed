@@ -6,7 +6,6 @@ from pathlib import Path
 from ninetoothed.backends.core import BuiltArtifact, Target
 from ninetoothed.backends.materializers.base import Materializer
 from ninetoothed.backends.toolchain import ascendc_compile_command
-from ninetoothed.compiler.cache import TOOLCHAIN_LOCK_DIR, cache_lock
 from ninetoothed.dtype import normalize_dtype
 
 
@@ -57,17 +56,14 @@ def _ascendc_wrapper(function, abi, tensor_specs):
 
 def _compile_library(source: Path, library: Path, *, arch: str, compiler=None) -> None:
     from ninetoothed.backends.materializers.native import native_library_output
+    from ninetoothed.backends.toolchain import resolve_ascendc_arch
 
     with native_library_output(library) as temporary:
-        with cache_lock(TOOLCHAIN_LOCK_DIR / "ccec"):
-            from ninetoothed.backends.toolchain import resolve_ascendc_arch
-
-            arch = resolve_ascendc_arch(arch)
-
-            command = ascendc_compile_command(
-                source, temporary, arch=arch, ccec=compiler
-            )
-            subprocess.run(command, check=True)
+        arch = resolve_ascendc_arch(arch)
+        command = ascendc_compile_command(
+            source, temporary, arch=arch, ccec=compiler
+        )
+        subprocess.run(command, check=True)
 
 
 def _validate_half_host_abi(built, abi, specs):

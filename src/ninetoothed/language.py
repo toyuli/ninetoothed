@@ -1,8 +1,18 @@
 import ast
 
-from triton.language.extra import libdevice
-
 from ninetoothed.symbol import Symbol
+
+try:
+    from triton.language.extra import libdevice
+except ImportError:
+
+    class _LibdeviceProxy:
+        """Fallback symbolic namespace when Triton is not installed on the host."""
+
+        def __getattr__(self, name: str):
+            return attribute(f"libdevice.{name}")
+
+    libdevice = _LibdeviceProxy()
 
 __all__ = ["libdevice"]
 

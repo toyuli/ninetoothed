@@ -209,36 +209,46 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             context.lowering_plans["scalar_tile_rejection"] = str(error)
             plan = None
 
-        if plan is not None:
-            guard = c_integer_expr(
-                dense_staging_memory_guard(
-                    context, context.variables, context.outputs, dense_inputs=False
-                )
+        nonoverlap_guard = c_integer_expr(
+            dense_staging_memory_guard(
+                context, context.variables, context.outputs, dense_inputs=False
             )
+        )
+        context.lowering_plans["nonoverlap_guard"] = nonoverlap_guard
 
-            if guard != "false":
-                context.lowering_plans["scalar_tiles"] = (plan, guard, tuple(arena))
-                context.scheduled_metadata["ascendc_scalar_tile_storage"] = {
-                    "bytes": arena_bytes[0],
-                    "estimated_storage_bytes": plan.scratch_bytes,
-                    "logical_tasks": plan.tasks,
-                    "budget": 184 * 1024,
-                    "nonoverlap_guard": guard,
-                }
+        if plan is not None and nonoverlap_guard != "false":
+            context.lowering_plans["scalar_tiles"] = (
+                plan,
+                nonoverlap_guard,
+                tuple(arena),
+            )
+            context.scheduled_metadata["ascendc_scalar_tile_storage"] = {
+                "bytes": arena_bytes[0],
+                "estimated_storage_bytes": plan.scratch_bytes,
+                "logical_tasks": plan.tasks,
+                "budget": 184 * 1024,
+                "nonoverlap_guard": nonoverlap_guard,
+            }
 
         used_plan = context.lowering_plans.get("scalar_tiles")
-        block_dim, block_source = _ascendc_block_dim(
-            context, plan=used_plan[0] if used_plan else None
+        block_dim, block_source, dynamic_cap, dynamic_min = _ascendc_block_dim(
+            context,
+            plan=used_plan[0] if used_plan else None,
+            nonoverlap_guard=nonoverlap_guard,
         )
+        is_dynamic = dynamic_cap > 1
         context.scheduled_metadata["ascendc_execution"] = {
-            "physical_blocks": block_dim,
+            "physical_blocks": dynamic_cap if is_dynamic else block_dim,
             "scalar_executor": (
                 "block-zero/subblock-zero"
-                if block_dim <= 1
+                if (block_dim <= 1 and not is_dynamic)
                 else "block-strided/subblock-zero"
             ),
-            "parallel_scalar_stores": block_dim > 1,
+            "parallel_scalar_stores": block_dim > 1 or is_dynamic,
             "block_dim": block_dim,
+            "dynamic_block_dim": is_dynamic,
+            "dynamic_block_cap": dynamic_cap if is_dynamic else 1,
+            "dynamic_min_units": dynamic_min if is_dynamic else 0,
             "block_dim_source": block_source,
         }
 
@@ -303,8 +313,15 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             for name, pointer in gm.items()
         )
         block_dim = _ascendc_selected_block_dim(context)
+        exec_meta = context.scheduled_metadata.get("ascendc_execution") or {}
+        is_dynamic = bool(exec_meta.get("dynamic_block_dim"))
+        dynamic_cap = int(exec_meta.get("dynamic_block_cap", 1))
+        dynamic_min = int(exec_meta.get("dynamic_min_units", MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK))
+        nonoverlap_guard = context.lowering_plans.get("nonoverlap_guard", "false")
+        selected = context.lowering_plans.get("scalar_tiles")
+        multi_block = block_dim > 1 or is_dynamic
 
-        if block_dim > 1:
+        if multi_block:
             block_id = allocate_private_symbol("nt_ascendc_block_id", body, *names)
             block_num = allocate_private_symbol("nt_ascendc_block_num", body, *names)
             lower = block_id
@@ -316,28 +333,50 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             # 不再对 subblock 早退：AIV 子块也参与，覆盖由 GetBlockIdx/GetBlockNum 自洽保证
             block_guard = "// block-partitioned execution"
         else:
+            block_id = "0"
             lower = "0"
             step = "1"
             preamble = ""
             block_guard = "if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) { return; }"
 
-        fallback = f"for (int64_t {self.index_name}={lower}; {self.index_name}<({total}); {self.index_name} += {step}) {{\n{common.indent_block(body, '    ')}\n}}"
-        selected = context.lowering_plans.get("scalar_tiles")
-        task_body = fallback
+        serial_fallback = (
+            f"for (int64_t {self.index_name}=0; {self.index_name}<({total}); "
+            f"{self.index_name} += 1) {{\n{common.indent_block(body, '    ')}\n}}"
+        )
 
         if selected is not None:
             plan, guard, arena = selected
             logical = allocate_private_symbol("nt_scalar_task", body, *names)
             tiled = plan.body.replace("GetBlockIdx()", logical)
+            else_clause = (
+                f"}} else if ({block_id} == 0 && GetSubBlockIdx() == 0) {{\n"
+                + common.indent_block(serial_fallback, "    ")
+                + "\n}"
+                if multi_block
+                else "} else {\n" + common.indent_block(serial_fallback, "    ") + "\n}"
+            )
             task_body = (
                 f"if ({guard}) {{\n"
                 + common.indent_block("\n".join(arena), "    ")
                 + f"\n    for (int64_t {logical}={lower}; {logical}<({plan.tasks}); {logical} += {step}) {{\n"
                 + common.indent_block(tiled, "        ")
-                + "\n    }\n} else {\n"
-                + common.indent_block(fallback, "    ")
-                + "\n}"
+                + "\n    }\n"
+                + else_clause
             )
+        elif multi_block and nonoverlap_guard != "false":
+            can_parallel = allocate_private_symbol("nt_can_parallel", body, *names)
+            loop_lower = allocate_private_symbol("nt_loop_lower", body, *names)
+            loop_step = allocate_private_symbol("nt_loop_step", body, *names)
+            task_body = (
+                f"bool {can_parallel} = ({nonoverlap_guard});\n"
+                f"if (!{can_parallel} && ({block_id} != 0 || GetSubBlockIdx() != 0)) {{ return; }}\n"
+                f"int64_t {loop_lower} = {can_parallel} ? {block_id} : 0;\n"
+                f"int64_t {loop_step} = {can_parallel} ? {step} : 1;\n"
+                f"for (int64_t {self.index_name}={loop_lower}; {self.index_name}<({total}); "
+                f"{self.index_name} += {loop_step}) {{\n{common.indent_block(body, '    ')}\n}}"
+            )
+        else:
+            task_body = serial_fallback
 
         support = "\n\n".join(
             (
@@ -354,6 +393,30 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             f"(GM_ADDR)(uintptr_t){name}" if name in gm else name for name in names
         ]
         kernel_name = context.kernel.kernel_name
+
+        if is_dynamic:
+            units_expr = selected[0].tasks if selected is not None else total
+            guard_expr = selected[1] if selected is not None else nonoverlap_guard
+            units_sym = allocate_private_symbol("nt_work_units", body, *names, stream)
+            raw_sym = allocate_private_symbol("nt_raw_blocks", body, *names, stream)
+            dim_sym = allocate_private_symbol("nt_launch_blocks", body, *names, stream)
+            host_launch_prep = (
+                f"    int64_t {units_sym} = ({guard_expr}) ? (int64_t)({units_expr}) : 1;\n"
+                f"    int64_t {raw_sym} = {units_sym} > 0 ? ({units_sym} / {dynamic_min}) : 1;\n"
+                f"    uint32_t {dim_sym} = {raw_sym} <= 1 ? 1u : "
+                f"({raw_sym} > {dynamic_cap} ? {dynamic_cap}u : (uint32_t){raw_sym});\n"
+            )
+            launch_dim_expr = dim_sym
+        elif block_dim > 1 and nonoverlap_guard != "false":
+            guard_expr = selected[1] if selected is not None else nonoverlap_guard
+            dim_sym = allocate_private_symbol("nt_launch_blocks", body, *names, stream)
+            host_launch_prep = (
+                f"    uint32_t {dim_sym} = ({guard_expr}) ? {block_dim}u : 1u;\n"
+            )
+            launch_dim_expr = dim_sym
+        else:
+            host_launch_prep = ""
+            launch_dim_expr = str(block_dim)
 
         return f"""// Generated by NineToothed's AscendC SSA backend.
 #include "kernel_operator.h"
@@ -378,7 +441,7 @@ extern "C" int launch_{kernel_name}(
 {_render_signature_params(host_parameters)}
 ) {{
 {decode}
-    {kernel_name}_kernel<<<{block_dim}, nullptr, {stream}>>>({", ".join(arguments)});
+{host_launch_prep}    {kernel_name}_kernel<<<{launch_dim_expr}, nullptr, {stream}>>>({", ".join(arguments)});
     return 0;
 }}
 """
@@ -546,7 +609,7 @@ def _integer_literal_value(expression) -> int | None:
 def _ascendc_parallel_rejection_reason(
     context, *, allow_reductions: bool = False
 ) -> str | None:
-    """静态白名单：无原子、非协作归约才允许块级并行；归约仅在 task 内独立时放行。"""
+    """静态白名单：无原子、无间接散写、非协作归约才允许块级并行。"""
     program = getattr(context.kernel, "ssa", None)
 
     if program is None:
@@ -565,6 +628,14 @@ def _ascendc_parallel_rejection_reason(
 
     if any(opcode.startswith("mem.atomic") for opcode in opcodes):
         return "atomic-ops"
+
+    if any(
+        store.attrs.get("source")
+        or store.attrs.get("indices")
+        or (len(store.operands) >= 2 and store.operands[1] not in context.outputs)
+        for store in context.stores
+    ):
+        return "indexed-store"
 
     if getattr(context, "cooperative_reduction_program", False):
         return "cooperative-reduction"
@@ -587,33 +658,55 @@ def _ascendc_block_dim_limit(context) -> tuple[int, str]:
     return DEFAULT_ASCENDC_BLOCK_DIM, "default"
 
 
-def _ascendc_block_dim(context, *, plan) -> tuple[int, str]:
-    # 有 scalar-tiles plan 时任务是按 outer axes 划分的（task 之间独立），
-    # 归约发生在 task 内部，故可放行 reduce.*；无 plan 的逐元素回路仍必须挡。
+def _ascendc_block_dim(
+    context, *, plan, nonoverlap_guard: str = "false"
+) -> tuple[int, str, int, int]:
+    # 有 nonoverlap_guard 时，不同 index 各自独立计算局部归约并写入互不重叠的输出元素；
+    # 若运行时检测到输入/输出别名重叠，launch 自动退回 1 块且仅由 0 号块顺序执行。
     reason = _ascendc_parallel_rejection_reason(
-        context, allow_reductions=plan is not None
+        context, allow_reductions=(plan is not None or nonoverlap_guard != "false")
     )
 
     if reason is not None:
-        return 1, f"rejected:{reason}"
+        return 1, f"rejected:{reason}", 1, 0
+
+    if nonoverlap_guard == "false":
+        return 1, "rejected:unguarded-overlap", 1, 0
+
+    has_per_index_reduction = plan is None and any(
+        operation.opcode.startswith("reduce.")
+        or operation.opcode in {"linalg.dot", "linalg.matmul"}
+        for block in context.kernel.ssa.blocks
+        for operation in _walk_ops(block.operations)
+    )
 
     if plan is not None:
         units = _integer_literal_value(plan.tasks)
+        minimum = MIN_TILE_UNITS_PER_ASCENDC_BLOCK
+    elif has_per_index_reduction:
+        units = _integer_literal_value(context.total)
         minimum = MIN_TILE_UNITS_PER_ASCENDC_BLOCK
     else:
         units = _integer_literal_value(context.total)
         minimum = MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK
 
-    if units is None or units <= 0:
-        return 1, "unknown-work"
-
     cap, source = _ascendc_block_dim_limit(context)
+
+    if units is None:
+        if cap <= 1:
+            return 1, f"static-cap:{source}", 1, 0
+
+        return 1, f"dynamic:{source}:min={minimum}", cap, minimum
+
+    if units <= 0:
+        return 1, "unknown-work", 1, 0
+
     blocks = min(cap, max(1, units // minimum))
 
     if blocks <= 1:
-        return 1, "work-too-small"
+        return 1, "work-too-small", 1, 0
 
-    return blocks, f"heuristic:{source}:units={units}:min={minimum}"
+    return blocks, f"heuristic:{source}:units={units}:min={minimum}", 1, 0
 
 
 def _ascendc_selected_block_dim(context) -> int:

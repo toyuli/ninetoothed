@@ -43,7 +43,16 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
         any(op.opcode == "scf.for" for op in all_ops)
         and sum(op.opcode in ("linalg.dot", "linalg.matmul") for op in all_ops) >= 2
     )
-    repeated_reductions = sum(op.opcode.startswith("reduce.") for op in all_ops) >= 2
+    reduction_count = sum(op.opcode.startswith("reduce.") for op in all_ops)
+    broadcast_reduction = reduction_count >= 1 and any(
+        op.opcode == "mem.store"
+        and (store_type := context.value_types.get(op.operands[0])) is not None
+        and store_type.shape
+        and all(str(axis).isdecimal() and int(axis) > 0 for axis in store_type.shape)
+        and prod(int(axis) for axis in store_type.shape) > 1
+        for op in operations
+    )
+    repeated_reductions = reduction_count >= 2 or broadcast_reduction
 
     if not (loop_products or repeated_reductions):
         return None

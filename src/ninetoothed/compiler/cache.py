@@ -236,7 +236,7 @@ def _architecture(compilation) -> Mapping[str, Any]:
         # 无法复用（昇腾上表现为把整轮 opt 评测从「命中缓存」退化成「全量重编译」）。
         execution = dict(compilation.artifact.metadata.get("ascendc_execution") or {})
 
-        if execution.get("block_dim", 1) > 1:
+        if execution.get("block_dim", 1) > 1 or execution.get("dynamic_block_dim"):
             architecture["ascendc_execution"] = execution
 
         return architecture

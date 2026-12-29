@@ -143,6 +143,33 @@ def test_ascendc_source_and_launch_contract():
     assert "::memcpy" in artifact.primary_source
     assert "nt_trig_remainder" not in source
 
+    dynamic_pointwise = lower(
+        _arrangement,
+        _increment,
+        (nt.Tensor(1, dtype=nt.float32), nt.Tensor(1, dtype=nt.float32)),
+        backend="ascendc",
+        kernel_name="ascendc_dynamic_pointwise",
+    )
+    assert dynamic_pointwise.metadata["ascendc_execution"]["dynamic_block_dim"] is True
+    assert "nt_launch_blocks" in dynamic_pointwise.primary_source
+
+    def _rms_arr(x, out):
+        return x.tile((1, 32)), out.tile((1, 32))
+
+    def _rms_app(x, out):
+        ms = ntl.sum(x * x, axis=1) / 32.0
+        out = x * ntl.rsqrt(ms[:, None] + 1.0e-5)  # noqa: F841
+
+    rms_art = lower(
+        _rms_arr,
+        _rms_app,
+        (nt.Tensor(2, dtype=nt.float32), nt.Tensor(2, dtype=nt.float32)),
+        backend="ascendc",
+        kernel_name="ascendc_dynamic_rms",
+    )
+    assert "nt_tile_arena" in rms_art.primary_source
+    assert rms_art.metadata["ascendc_execution"]["dynamic_block_dim"] is True
+
 
 def test_ascendc_jit_aot_reload_and_numerics(tmp_path):
     import torch
