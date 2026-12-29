@@ -209,6 +209,29 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             context.lowering_plans["scalar_tile_rejection"] = str(error)
             plan = None
 
+        if plan is not None and context.kernel.ssa is not None:
+            all_ssa_ops = tuple(
+                op
+                for block in context.kernel.ssa.blocks
+                for op in _walk_ops(block.operations)
+            )
+            dot_cnt = sum(
+                op.opcode in {"linalg.dot", "linalg.matmul"} for op in all_ssa_ops
+            )
+            red_cnt = sum(op.opcode.startswith("reduce.") for op in all_ssa_ops)
+            static_tasks = _integer_literal_value(plan.tasks)
+
+            if (
+                dot_cnt == 1
+                and red_cnt == 0
+                and static_tasks is not None
+                and static_tasks < 16
+            ):
+                context.lowering_plans["scalar_tile_rejection"] = (
+                    "prefer-multicore-dot-fallback"
+                )
+                plan = None
+
         nonoverlap_guard = c_integer_expr(
             dense_staging_memory_guard(
                 context, context.variables, context.outputs, dense_inputs=False
@@ -372,25 +395,60 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 + else_clause
             )
         elif multi_block and nonoverlap_guard != "false":
+            from ninetoothed.backends.emitters.ascendc_vector import (
+                try_render_ascendc_vector_fast_path,
+            )
+
             can_parallel = allocate_private_symbol("nt_can_parallel", body, *names)
             loop_lower = allocate_private_symbol("nt_loop_lower", body, *names)
             loop_step = allocate_private_symbol("nt_loop_step", body, *names)
             echunk = allocate_private_symbol("nt_echunk", body, *names)
             estart = allocate_private_symbol("nt_estart", body, *names)
             eend = allocate_private_symbol("nt_eend", body, *names)
-            task_body = (
-                f"bool {can_parallel} = ({nonoverlap_guard});\n"
-                f"if (!{can_parallel} && ({block_id} != 0 || GetSubBlockIdx() != 0)) {{ return; }}\n"
-                f"int64_t {loop_lower} = {can_parallel} ? {block_id} : 0;\n"
-                f"int64_t {loop_step} = {can_parallel} ? {step} : 1;\n"
+            scalar_multi_body = (
                 f"int64_t {echunk} = ((({total}) + {loop_step} - 1) / {loop_step});\n"
-                f"if ({can_parallel} && ({total}) > 128) {{ {echunk} = (({echunk} + 127) / 128) * 128; }}\n"
+                f"if ({can_parallel} && ({total}) > 2048) {{ {echunk} = (({echunk} + 511) / 512) * 512; }}\n"
+                f"else if ({can_parallel} && ({total}) > 128) {{ {echunk} = (({echunk} + 127) / 128) * 128; }}\n"
                 f"if ({echunk} < 1) {{ {echunk} = 1; }}\n"
                 f"int64_t {estart} = {loop_lower} * {echunk};\n"
                 f"int64_t {eend} = {estart} + {echunk};\n"
                 f"if ({eend} > ({total})) {{ {eend} = ({total}); }}\n"
                 f"for (int64_t {self.index_name}={estart}; {self.index_name}<{eend}; "
                 f"{self.index_name} += 1) {{\n{common.indent_block(body, '    ')}\n}}"
+            )
+            vec_fast = try_render_ascendc_vector_fast_path(
+                context,
+                nonoverlap_guard=nonoverlap_guard,
+                can_parallel_sym=can_parallel,
+                block_id=loop_lower,
+                block_step=loop_step,
+                reserved_names=(
+                    *names,
+                    *gm.values(),
+                    stream,
+                    block_id,
+                    can_parallel,
+                    loop_lower,
+                    loop_step,
+                    echunk,
+                    estart,
+                    eend,
+                ),
+            )
+            if vec_fast is not None:
+                dispatch_body = (
+                    f"{vec_fast} else {{\n"
+                    f"{common.indent_block(scalar_multi_body, '    ')}\n"
+                    "}"
+                )
+            else:
+                dispatch_body = scalar_multi_body
+            task_body = (
+                f"bool {can_parallel} = ({nonoverlap_guard});\n"
+                f"if (!{can_parallel} && ({block_id} != 0 || GetSubBlockIdx() != 0)) {{ return; }}\n"
+                f"int64_t {loop_lower} = {can_parallel} ? {block_id} : 0;\n"
+                f"int64_t {loop_step} = {can_parallel} ? {step} : 1;\n"
+                f"{dispatch_body}"
             )
         else:
             task_body = serial_fallback
@@ -584,8 +642,21 @@ MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK = 256
 MIN_TILE_UNITS_PER_ASCENDC_BLOCK = 1
 ASCENDC_TILE_ARENA_BUDGET = 176 * 1024
 ASCENDC_DMA_CACHE_UB_BASE = 176 * 1024
-ASCENDC_DMA_CACHE_LINE_BYTES = 512
+ASCENDC_DMA_CACHE_UB_LIMIT = 192 * 1024 - 256
 ASCENDC_DMA_CACHE_MAX_SLOTS = 30
+
+
+def _select_ascendc_dma_line_bytes(num_slots: int, *, has_dot: bool = False) -> int:
+    if not has_dot:
+        return 512
+
+    available = ASCENDC_DMA_CACHE_UB_LIMIT - ASCENDC_DMA_CACHE_UB_BASE
+
+    for line_bytes in (4096, 2048, 1024, 512):
+        if num_slots * line_bytes <= available:
+            return line_bytes
+
+    return 512
 
 
 def _ascendc_physical_span_expr(info) -> str | None:
@@ -630,30 +701,18 @@ def _inject_ascendc_dma_line_caches(
     nonoverlap_guard: str,
     reserved_names: tuple[str, ...],
 ) -> str:
-    """Coalesce scalar GM DMA into 512B UB read-ahead and write-combining lines."""
+    """Coalesce scalar GM DMA into adaptive 512B..4KiB UB read/write lines."""
     if nonoverlap_guard == "false":
         return task_body
 
     has_indexed_store = any(
-        store.attrs.get("source")
-        or store.attrs.get("indices")
-        or (len(store.operands) >= 2 and store.operands[1] not in context.outputs)
-        for store in context.stores
+        _is_unsafe_indexed_store(store, context) for store in context.stores
     )
 
-    used_syms = list(reserved_names)
-    slot_idx = 0
-    init_lines: list[str] = []
-    flush_lines: list[str] = []
-    rewritten = task_body
-    guard_sym = allocate_private_symbol("nt_dma_safe", rewritten, *used_syms)
-    used_syms.append(guard_sym)
+    ro_candidates: list[tuple[str, Any, str, re.Pattern[str]]] = []
 
     for name in context.variables:
-        if slot_idx >= ASCENDC_DMA_CACHE_MAX_SLOTS:
-            break
-
-        if name in context.outputs:
+        if len(ro_candidates) >= ASCENDC_DMA_CACHE_MAX_SLOTS or name in context.outputs:
             continue
 
         info = context.tensors.get(name)
@@ -664,35 +723,17 @@ def _inject_ascendc_dma_line_caches(
 
         pattern = re.compile(rf"\bnt_scalar_load\(\s*{re.escape(name)}\s*,")
 
-        if not pattern.search(rewritten):
-            continue
+        if pattern.search(task_body):
+            ro_candidates.append((name, info, span_expr, pattern))
 
-        ub_off = ASCENDC_DMA_CACHE_UB_BASE + slot_idx * ASCENDC_DMA_CACHE_LINE_BYTES
-        slot_idx += 1
-        rc_sym = allocate_private_symbol(f"nt_rc_{name}", rewritten, *used_syms)
-        used_syms.append(rc_sym)
-        norm_dt = _normalize_dtype(info.dtype)
-
-        if norm_dt == "bfloat16":
-            init_lines.append(
-                f"NtReadCache<uint16_t, {ub_off}u> {rc_sym}; "
-                f"{rc_sym}.init((const __gm__ uint16_t *){name}, {guard_sym} ? ({span_expr}) : 0);"
-            )
-            rewritten = pattern.sub(f"nt_rc_bfloat16_load({rc_sym},", rewritten)
-        else:
-            c_dt = target.type_name(info.dtype)
-            init_lines.append(
-                f"NtReadCache<{c_dt}, {ub_off}u> {rc_sym}; "
-                f"{rc_sym}.init({name}, {guard_sym} ? ({span_expr}) : 0);"
-            )
-            rewritten = pattern.sub(f"{rc_sym}.load(", rewritten)
+    wo_candidates: list[tuple[str, Any, str, re.Pattern[str]]] = []
 
     if not has_indexed_store:
         for name in context.outputs:
-            if slot_idx >= ASCENDC_DMA_CACHE_MAX_SLOTS:
-                break
-
-            if name in context.variables:
+            if (
+                len(ro_candidates) + len(wo_candidates) >= ASCENDC_DMA_CACHE_MAX_SLOTS
+                or name in context.variables
+            ):
                 continue
 
             info = context.tensors.get(name)
@@ -703,33 +744,71 @@ def _inject_ascendc_dma_line_caches(
 
             pattern = re.compile(rf"\bnt_scalar_store\(\s*{re.escape(name)}\s*,")
 
-            if not pattern.search(rewritten):
-                continue
+            if pattern.search(task_body):
+                wo_candidates.append((name, info, span_expr, pattern))
 
-            ub_off = ASCENDC_DMA_CACHE_UB_BASE + slot_idx * ASCENDC_DMA_CACHE_LINE_BYTES
-            slot_idx += 1
-            wc_sym = allocate_private_symbol(f"nt_wc_{name}", rewritten, *used_syms)
-            used_syms.append(wc_sym)
-            norm_dt = _normalize_dtype(info.dtype)
+    total_slots = len(ro_candidates) + len(wo_candidates)
 
-            if norm_dt == "bfloat16":
-                init_lines.append(
-                    f"NtWriteCombine<uint16_t, {ub_off}u> {wc_sym}; "
-                    f"{wc_sym}.init((__gm__ uint16_t *){name}, {guard_sym});"
-                )
-                rewritten = pattern.sub(f"nt_wc_bfloat16_store({wc_sym},", rewritten)
-            else:
-                c_dt = target.type_name(info.dtype)
-                init_lines.append(
-                    f"NtWriteCombine<{c_dt}, {ub_off}u> {wc_sym}; "
-                    f"{wc_sym}.init({name}, {guard_sym});"
-                )
-                rewritten = pattern.sub(f"nt_wc_scalar_store({wc_sym},", rewritten)
-
-            flush_lines.append(f"{wc_sym}.flush();")
-
-    if not init_lines:
+    if total_slots == 0:
         return task_body
+
+    has_dot = context.kernel.ssa is not None and any(
+        op.opcode in {"linalg.dot", "linalg.matmul"}
+        for blk in context.kernel.ssa.blocks
+        for op in _walk_ops(blk.operations)
+    )
+    line_bytes = _select_ascendc_dma_line_bytes(total_slots, has_dot=has_dot)
+    used_syms = list(reserved_names)
+    slot_idx = 0
+    init_lines: list[str] = []
+    flush_lines: list[str] = []
+    rewritten = task_body
+    guard_sym = allocate_private_symbol("nt_dma_safe", rewritten, *used_syms)
+    used_syms.append(guard_sym)
+
+    for name, info, span_expr, pattern in ro_candidates:
+        ub_off = ASCENDC_DMA_CACHE_UB_BASE + slot_idx * line_bytes
+        slot_idx += 1
+        rc_sym = allocate_private_symbol(f"nt_rc_{name}", rewritten, *used_syms)
+        used_syms.append(rc_sym)
+        norm_dt = _normalize_dtype(info.dtype)
+
+        if norm_dt == "bfloat16":
+            init_lines.append(
+                f"NtReadCache<uint16_t, {ub_off}u, {line_bytes}u> {rc_sym}; "
+                f"{rc_sym}.init((const __gm__ uint16_t *){name}, {guard_sym} ? ({span_expr}) : 0);"
+            )
+            rewritten = pattern.sub(f"nt_rc_bfloat16_load({rc_sym},", rewritten)
+        else:
+            c_dt = target.type_name(info.dtype)
+            init_lines.append(
+                f"NtReadCache<{c_dt}, {ub_off}u, {line_bytes}u> {rc_sym}; "
+                f"{rc_sym}.init({name}, {guard_sym} ? ({span_expr}) : 0);"
+            )
+            rewritten = pattern.sub(f"{rc_sym}.load(", rewritten)
+
+    for name, info, _span_expr, pattern in wo_candidates:
+        ub_off = ASCENDC_DMA_CACHE_UB_BASE + slot_idx * line_bytes
+        slot_idx += 1
+        wc_sym = allocate_private_symbol(f"nt_wc_{name}", rewritten, *used_syms)
+        used_syms.append(wc_sym)
+        norm_dt = _normalize_dtype(info.dtype)
+
+        if norm_dt == "bfloat16":
+            init_lines.append(
+                f"NtWriteCombine<uint16_t, {ub_off}u, {line_bytes}u> {wc_sym}; "
+                f"{wc_sym}.init((__gm__ uint16_t *){name}, {guard_sym});"
+            )
+            rewritten = pattern.sub(f"nt_wc_bfloat16_store({wc_sym},", rewritten)
+        else:
+            c_dt = target.type_name(info.dtype)
+            init_lines.append(
+                f"NtWriteCombine<{c_dt}, {ub_off}u, {line_bytes}u> {wc_sym}; "
+                f"{wc_sym}.init({name}, {guard_sym});"
+            )
+            rewritten = pattern.sub(f"nt_wc_scalar_store({wc_sym},", rewritten)
+
+        flush_lines.append(f"{wc_sym}.flush();")
 
     parts = [f"bool {guard_sym} = ({nonoverlap_guard});", *init_lines, rewritten, *flush_lines]
 
@@ -784,6 +863,169 @@ def _integer_literal_value(expression) -> int | None:
     return _eval_integer_node(node)
 
 
+def _eval_env_integer_node(node, env: dict[str, int]) -> int | None:
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+
+    if isinstance(node, ast.Constant):
+        return (
+            node.value
+            if isinstance(node.value, int) and not isinstance(node.value, bool)
+            else None
+        )
+
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _eval_env_integer_node(node.operand, env)
+        return None if value is None else -value
+
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Div, ast.Mod)
+    ):
+        left = _eval_env_integer_node(node.left, env)
+        right = _eval_env_integer_node(node.right, env)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if right == 0:
+            return None
+        if isinstance(node.op, ast.Mod):
+            return left % right
+        return left // right
+
+    return None
+
+
+def _is_disjoint_tile_local_store(store, context) -> bool:
+    """Prove an indexed `out[i]` store writes strictly within an outer_index-disjoint tile."""
+    if (
+        store.attrs.get("source")
+        or store.attrs.get("target_shape")
+        or len(store.operands) < 2
+        or store.operands[1] not in context.outputs
+    ):
+        return False
+
+    indices = tuple(store.attrs.get("indices") or ())
+    if len(indices) != 1:
+        return False
+
+    program = getattr(context.kernel, "ssa", None)
+    if program is None:
+        return False
+
+    inductions = {
+        op.attrs.get("induction")
+        for blk in program.blocks
+        for op in _walk_ops(blk.operations)
+        if op.opcode == "scf.for" and op.attrs.get("induction")
+    }
+    idx_sym = str(indices[0])
+    idx_op = context.operations.get(idx_sym)
+    is_const_idx = (
+        idx_op is not None
+        and idx_op.opcode == "arith.constant"
+        and isinstance(idx_op.attrs.get("value"), int)
+        and not isinstance(idx_op.attrs.get("value"), bool)
+    )
+    if idx_sym not in inductions and not is_const_idx:
+        return False
+
+    info = context.tensors.get(store.operands[1])
+    if info is None:
+        return False
+    templates = (info.attrs or {}).get("access_templates", ())
+    if len(templates) != 1:
+        return False
+
+    t_shape = tuple(map(str, templates[0].get("shape", ())))
+    if len(t_shape) != 1 or not t_shape[0].isdecimal():
+        return False
+    tile_k = int(t_shape[0])
+    if tile_k < 1 or tile_k > 4096:
+        return False
+
+    offsets = tuple(map(str, templates[0].get("offsets", ())))
+    if not offsets:
+        return False
+
+    outer_nodes = []
+    tile_axes_found = 0
+
+    for off_s in offsets:
+        try:
+            tree = ast.parse(off_s, mode="eval").body
+        except (SyntaxError, ValueError):
+            return False
+
+        names_in_tree = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        if "value_0" not in names_in_tree:
+            outer_nodes.append(tree)
+            continue
+
+        if not (isinstance(tree, ast.BinOp) and isinstance(tree.op, ast.Add)):
+            return False
+        left_names = {n.id for n in ast.walk(tree.left) if isinstance(n, ast.Name)}
+        right_names = {n.id for n in ast.walk(tree.right) if isinstance(n, ast.Name)}
+        if "value_0" in left_names or right_names != {"value_0"}:
+            return False
+
+        vals = [_eval_env_integer_node(tree.right, {"value_0": v}) for v in range(tile_k)]
+        if any(v is None for v in vals):
+            return False
+
+        if all(v == 0 for v in vals):
+            outer_nodes.append(tree.left)
+        elif vals == list(range(tile_k)):
+            if not (
+                isinstance(tree.left, ast.BinOp)
+                and isinstance(tree.left.op, ast.Mult)
+                and _eval_integer_node(tree.left.right) == tile_k
+            ):
+                return False
+            tile_axes_found += 1
+            outer_nodes.append(tree.left.left)
+        else:
+            return False
+
+    if tile_axes_found != 1:
+        return False
+
+    all_syms = sorted(
+        {
+            n.id
+            for node in outer_nodes
+            for n in ast.walk(node)
+            if isinstance(n, ast.Name) and n.id != "outer_index"
+        }
+    )
+    probe_env = {sym: 513 + 64 * idx for idx, sym in enumerate(all_syms)}
+    seen_coords = set()
+    for probe_outer in range(64):
+        env = dict(probe_env)
+        env["outer_index"] = probe_outer
+        coord = tuple(_eval_env_integer_node(node, env) for node in outer_nodes)
+        if any(c is None for c in coord) or coord in seen_coords:
+            return False
+        seen_coords.add(coord)
+
+    return True
+
+
+def _is_unsafe_indexed_store(store, context) -> bool:
+    if store.attrs.get("source") or (
+        len(store.operands) >= 2 and store.operands[1] not in context.outputs
+    ):
+        return True
+    if store.attrs.get("indices"):
+        return not _is_disjoint_tile_local_store(store, context)
+    return False
+
+
 def _ascendc_parallel_rejection_reason(
     context, *, allow_reductions: bool = False
 ) -> str | None:
@@ -807,12 +1049,7 @@ def _ascendc_parallel_rejection_reason(
     if any(opcode.startswith("mem.atomic") for opcode in opcodes):
         return "atomic-ops"
 
-    if any(
-        store.attrs.get("source")
-        or store.attrs.get("indices")
-        or (len(store.operands) >= 2 and store.operands[1] not in context.outputs)
-        for store in context.stores
-    ):
+    if any(_is_unsafe_indexed_store(store, context) for store in context.stores):
         return "indexed-store"
 
     if getattr(context, "cooperative_reduction_program", False):
@@ -853,7 +1090,7 @@ def _ascendc_block_dim(
 
     has_per_index_reduction = plan is None and any(
         operation.opcode.startswith("reduce.")
-        or operation.opcode in {"linalg.dot", "linalg.matmul"}
+        or operation.opcode in {"linalg.dot", "linalg.matmul", "scf.for"}
         for block in context.kernel.ssa.blocks
         for operation in _walk_ops(block.operations)
     )
@@ -863,7 +1100,7 @@ def _ascendc_block_dim(
         minimum = MIN_TILE_UNITS_PER_ASCENDC_BLOCK
     elif has_per_index_reduction:
         units = _integer_literal_value(context.total)
-        minimum = MIN_TILE_UNITS_PER_ASCENDC_BLOCK
+        minimum = 16
     else:
         units = _integer_literal_value(context.total)
         minimum = MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK
@@ -961,16 +1198,16 @@ template<class T> __aicore__ inline void nt_dma_store(__gm__ T* base, int64_t in
 }
 
 template <class T> struct _nt_value_cast;
-template <class T, uint32_t UB_OFF>
+template <class T, uint32_t UB_OFF, uint32_t LINE_BYTES = 512>
 struct NtReadCache {
-    static constexpr int64_t LINE_ELEMS = (int64_t)(512 / sizeof(T));
+    static constexpr int64_t LINE_ELEMS = (int64_t)(LINE_BYTES / sizeof(T));
     const __gm__ T* base;
     __ubuf__ const T* ub_ptr;
     int64_t limit;
     int64_t tag;
     int64_t count;
     __aicore__ inline void init(const __gm__ T* ptr, int64_t lim) {
-        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, LINE_BYTES);
         base = ptr;
         ub_ptr = (__ubuf__ const T *)line.GetPhyAddr();
         limit = lim;
@@ -988,7 +1225,7 @@ struct NtReadCache {
         int64_t start = index & ~(LINE_ELEMS - 1);
         int64_t n = limit - start;
         if (n > LINE_ELEMS) { n = LINE_ELEMS; }
-        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, LINE_BYTES);
         GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer((__gm__ uint8_t *)(base + start));
         DataCopyExtParams copy{1, (uint32_t)(n * sizeof(T)), 0, 0, 0};
@@ -1002,22 +1239,22 @@ struct NtReadCache {
         return ub_ptr[index - start];
     }
 };
-template <uint32_t UB_OFF>
-__aicore__ inline NtBFloat16 nt_rc_bfloat16_load(NtReadCache<uint16_t, UB_OFF>& rc, int64_t index) {
+template <uint32_t UB_OFF, uint32_t LINE_BYTES>
+__aicore__ inline NtBFloat16 nt_rc_bfloat16_load(NtReadCache<uint16_t, UB_OFF, LINE_BYTES>& rc, int64_t index) {
     NtBFloat16 result;
     result.bits = rc.load(index);
     return result;
 }
-template <class T, uint32_t UB_OFF>
+template <class T, uint32_t UB_OFF, uint32_t LINE_BYTES = 512>
 struct NtWriteCombine {
-    static constexpr int64_t LINE_ELEMS = (int64_t)(512 / sizeof(T));
+    static constexpr int64_t LINE_ELEMS = (int64_t)(LINE_BYTES / sizeof(T));
     __gm__ T* base;
     __ubuf__ T* ub_ptr;
     bool enabled;
     int64_t start;
     int64_t count;
     __aicore__ inline void init(__gm__ T* ptr, bool en) {
-        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, LINE_BYTES);
         base = ptr;
         ub_ptr = (__ubuf__ T *)line.GetPhyAddr();
         enabled = en;
@@ -1028,7 +1265,7 @@ struct NtWriteCombine {
         if (count <= 0) { return; }
         asm volatile("" ::: "memory");
         SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
-        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, 512);
+        LocalTensor<uint8_t> line(TPosition::VECCALC, UB_OFF, LINE_BYTES);
         GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer((__gm__ uint8_t *)(base + start));
         DataCopyExtParams copy{1, (uint32_t)(count * sizeof(T)), 0, 0, 0};
@@ -1064,12 +1301,12 @@ struct NtWriteCombine {
         count = 1;
     }
 };
-template <class T, uint32_t UB_OFF, class V>
-__aicore__ inline void nt_wc_scalar_store(NtWriteCombine<T, UB_OFF>& wc, int64_t index, V value) {
+template <class T, uint32_t UB_OFF, uint32_t LINE_BYTES, class V>
+__aicore__ inline void nt_wc_scalar_store(NtWriteCombine<T, UB_OFF, LINE_BYTES>& wc, int64_t index, V value) {
     wc.store(index, _nt_value_cast<T>::apply(value));
 }
-template <uint32_t UB_OFF, class V>
-__aicore__ inline void nt_wc_bfloat16_store(NtWriteCombine<uint16_t, UB_OFF>& wc, int64_t index, V value) {
+template <uint32_t UB_OFF, uint32_t LINE_BYTES, class V>
+__aicore__ inline void nt_wc_bfloat16_store(NtWriteCombine<uint16_t, UB_OFF, LINE_BYTES>& wc, int64_t index, V value) {
     NtBFloat16 result((float)value);
     wc.store(index, result.bits);
 }

@@ -1222,6 +1222,7 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
     if op.opcode == "mem.store":
         value_name = op.operands[0]
         value = _emit_value(value_name, ctx)
+        ctx.load_element_memo.clear()
         tensor = op.operands[1]
         view_index = _store_index(op, ctx)
         info = ctx.tensor_infos.get(tensor)
@@ -1353,6 +1354,31 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             if _is_bool_scalar_value(name, ctx) and ctx.target.tir_value_semantics:
                 return f"({name} != 0)"
             return name
+        if (
+            ctx.target.backend.value == "ascendc"
+            and not ctx.vector_program
+            and not ctx.block_program
+            and ctx.tensor_infos[name].ndim > 0
+        ):
+            cur_coords = _current_coords(_value_axes(name, ctx), ctx)
+            load_key = (name, tuple(cur_coords))
+            cached_load = ctx.load_element_memo.get(load_key)
+            if cached_load is not None:
+                return cached_load
+            loaded_expr = _tensor_value(name, ctx)
+            elem_dt = _normalize_dtype(ctx.tensor_infos[name].dtype)
+            if elem_dt and ctx.temp_counter is not None:
+                tmp_ld = _fresh_temp(ctx, f"nt_ld_{name}")
+                ctx.lines.append(
+                    ctx.target.local_decl(
+                        ssa.Type(kind="scalar", dtype=elem_dt),
+                        tmp_ld,
+                        loaded_expr,
+                    )
+                )
+                ctx.load_element_memo[load_key] = tmp_ld
+                return tmp_ld
+            return loaded_expr
         return _tensor_value(name, ctx)
 
     op = ctx.operations[name]
@@ -1927,6 +1953,31 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
             if ctx.tensor_infos[name].shape:
                 return _load_tensor_at(name, coords, ctx)
             return _tensor_value(name, ctx)
+
+        if (
+            ctx.target.backend.value == "ascendc"
+            and not ctx.vector_program
+            and not ctx.block_program
+        ):
+            load_key = (name, tuple(coords))
+            cached_load = ctx.load_element_memo.get(load_key)
+            if cached_load is not None:
+                return cached_load
+            loaded_expr = _load_tensor_at(name, coords, ctx)
+            elem_dt = _normalize_dtype(ctx.tensor_infos[name].dtype)
+            if elem_dt and ctx.temp_counter is not None:
+                tmp_ld = _fresh_temp(ctx, f"nt_ld_{name}")
+                ctx.lines.append(
+                    ctx.target.local_decl(
+                        ssa.Type(kind="scalar", dtype=elem_dt),
+                        tmp_ld,
+                        loaded_expr,
+                    )
+                )
+                ctx.load_element_memo[load_key] = tmp_ld
+                return tmp_ld
+            return loaded_expr
+
         return _load_tensor_at(name, coords, ctx)
 
     op = ctx.operations.get(name)

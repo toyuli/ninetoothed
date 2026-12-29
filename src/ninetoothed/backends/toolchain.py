@@ -402,9 +402,14 @@ def _ccec_include_dirs(home: Path) -> tuple[str, ...]:
 
 def _cxx_system_include_dirs() -> tuple[str, ...]:
     """Ask the host compiler for its C++ library paths, including multiarch."""
+    return _cached_cxx_system_include_dirs(os.environ.get("CXX", ""))
+
+
+@lru_cache(maxsize=8)
+def _cached_cxx_system_include_dirs(cxx_env: str) -> tuple[str, ...]:
     compiler = (
-        shutil.which(os.environ["CXX"])
-        if os.environ.get("CXX")
+        shutil.which(cxx_env)
+        if cxx_env
         else shutil.which("c++") or shutil.which("g++")
     )
 

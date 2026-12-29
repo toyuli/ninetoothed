@@ -1,0 +1,939 @@
+"""AscendC AIV 256B hardware vector-pipe fast path for contiguous elementwise DAGs."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from typing import Any
+
+from ninetoothed.backends.emitters import ssa as common
+from ninetoothed.backends.emitters.analysis import operation_value_references
+from ninetoothed.backends.emitters.base import ModuleRenderContext
+from ninetoothed.backends.emitters.expressions import c_integer_expr
+from ninetoothed.backends.emitters.task_launch import allocate_private_symbol
+from ninetoothed.ir import ssa
+
+_normalize_dtype = common.normalize_dtype
+
+VEC_TILE_ELEMS = 2048
+VEC_F32_SLOT_BYTES = VEC_TILE_ELEMS * 4  # 8192B (32B-aligned)
+VEC_F16_SLOT_BYTES = VEC_TILE_ELEMS * 2  # 4096B (32B-aligned)
+VEC_MASK_SLOT_BYTES = VEC_TILE_ELEMS     # 2048B (32B-aligned)
+VEC_UB_BUDGET_BYTES = 176 * 1024         # [0 .. 176 KiB), disjoint from [176 KiB .. 192 KiB)
+
+_CMP_MODES = {
+    "cmp.lt": "CMPMODE::LT",
+    "cmp.le": "CMPMODE::LE",
+    "cmp.gt": "CMPMODE::GT",
+    "cmp.ge": "CMPMODE::GE",
+    "cmp.eq": "CMPMODE::EQ",
+    "cmp.ne": "CMPMODE::NE",
+}
+
+_INVERTED_ZERO_POS = {"cmp.gt", "cmp.ge"}
+_INVERTED_ZERO_NEG = {"cmp.lt", "cmp.le"}
+
+
+def _c_f32_literal(value: float) -> str:
+    if value == 0.0:
+        return "-0.0f" if math.copysign(1.0, value) < 0 else "0.0f"
+    text = repr(float(value))
+    if "e" not in text and "E" not in text and "." not in text:
+        text += ".0"
+    return f"{text}f"
+
+
+def _is_zero_literal_op(name: str, op_map: dict[str, ssa.Operation]) -> bool:
+    op = op_map.get(name)
+    if op is None:
+        return False
+    if op.opcode == "tensor.zeros":
+        return True
+    if op.opcode in {"arith.constant", "tensor.full"} and not op.operands:
+        val = op.attrs.get("value")
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) == 0.0
+    return False
+
+
+def _negated_operand(name: str, op_map: dict[str, ssa.Operation]) -> str | None:
+    op = op_map.get(name)
+    if op is None:
+        return None
+    if op.opcode == "arith.neg" and len(op.operands) == 1:
+        return op.operands[0]
+    if op.opcode == "arith.sub" and len(op.operands) == 2 and _is_zero_literal_op(op.operands[0], op_map):
+        return op.operands[1]
+    return None
+
+
+def _match_special_where(
+    cond_name: str,
+    yes_name: str,
+    no_name: str,
+    op_map: dict[str, ssa.Operation],
+) -> tuple[str, str] | None:
+    """Recognize exact single-instruction Abs / Relu patterns in select.where."""
+    cmp_op = op_map.get(cond_name)
+    if cmp_op is None or cmp_op.opcode not in _CMP_MODES or len(cmp_op.operands) != 2:
+        return None
+    lhs, rhs = cmp_op.operands
+    code = cmp_op.opcode
+    if not _is_zero_literal_op(rhs, op_map):
+        return None
+
+    # where(x < 0, -x, x) or where(x > 0, x, -x) -> Abs(x)
+    if code in _INVERTED_ZERO_NEG and no_name == lhs and _negated_operand(yes_name, op_map) == lhs:
+        return ("abs", lhs)
+    if code in _INVERTED_ZERO_POS and yes_name == lhs and _negated_operand(no_name, op_map) == lhs:
+        return ("abs", lhs)
+
+    # where(x > 0, x, 0) or where(x < 0, 0, x) -> Relu(x)
+    if code in _INVERTED_ZERO_POS and yes_name == lhs and _is_zero_literal_op(no_name, op_map):
+        return ("relu", lhs)
+    if code in _INVERTED_ZERO_NEG and no_name == lhs and _is_zero_literal_op(yes_name, op_map):
+        return ("relu", lhs)
+
+    return None
+
+
+def _nd_tensor_eligible(info) -> tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
+    attrs = info.attrs or {}
+    if (
+        attrs.get("jagged_offsets_param")
+        or attrs.get("jagged_dim") is not None
+        or attrs.get("custom_tiling")
+        or tuple(attrs.get("layout_operations", ())) != ("tile",)
+    ):
+        return None
+
+    src_ndim = int(attrs.get("source_ndim", info.ndim))
+    src_shape = tuple(map(str, attrs.get("source_shape") or info.source_shape or info.shape))
+    src_strides = tuple(map(str, info.source_strides or attrs.get("source_strides", ())))
+    app_shape = tuple(map(str, attrs.get("application_shape", ())))
+    templates = attrs.get("access_templates", ())
+
+    if (
+        src_ndim < 1
+        or len(src_shape) != src_ndim
+        or (src_strides and len(src_strides) != src_ndim)
+        or not app_shape
+        or len(templates) != 1
+        or tuple(map(str, templates[0].get("shape", ()))) != app_shape
+        or any(not re.fullmatch(r"[A-Za-z_]\w*|\d+", ax) for ax in src_shape)
+        or any(not ax.isdecimal() or int(ax) <= 0 for ax in app_shape)
+    ):
+        return None
+
+    return src_ndim, src_shape, src_strides, app_shape
+
+
+def try_render_ascendc_vector_fast_path(
+    context: ModuleRenderContext,
+    *,
+    nonoverlap_guard: str,
+    can_parallel_sym: str,
+    block_id: str,
+    block_step: str,
+    reserved_names: tuple[str, ...],
+) -> str | None:
+    """Return an `if (nt_vec_ok) { ... }` block using AscendC V-pipe, or None."""
+    program = context.kernel.ssa
+    if (
+        program is None
+        or len(program.blocks) != 1
+        or nonoverlap_guard == "false"
+        or context.lowering_plans.get("scalar_tiles") is not None
+    ):
+        return None
+
+    operations = program.blocks[0].operations
+    if any(op.regions for op in operations):
+        return None
+
+    nd_inputs = [n for n in context.variables if context.tensors[n].ndim > 0]
+    nd_outputs = [n for n in context.outputs if context.tensors[n].ndim > 0]
+    if (
+        not nd_outputs
+        or len(nd_inputs) + len(nd_outputs) > 10
+        or (set(nd_inputs) & set(nd_outputs))
+    ):
+        return None
+
+    io_dtypes = {_normalize_dtype(context.tensors[n].dtype) for n in (*nd_inputs, *nd_outputs)}
+    if len(io_dtypes) != 1:
+        return None
+    io_dtype = next(iter(io_dtypes))
+    if io_dtype not in {"float32", "float16"}:
+        return None
+
+    layout_facts: dict[str, tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {}
+    for name in (*nd_inputs, *nd_outputs):
+        fact = _nd_tensor_eligible(context.tensors[name])
+        if fact is None:
+            return None
+        layout_facts[name] = fact
+
+    ref_name = nd_outputs[0]
+    ref_ndim, ref_shape, _ref_strides, ref_app_shape = layout_facts[ref_name]
+    for name, (ndim, _sh, _st, app_sh) in layout_facts.items():
+        if ndim != ref_ndim or app_sh != ref_app_shape:
+            return None
+
+    op_map = {res.name: op for op in operations for res in op.results}
+    nd_input_set = set(nd_inputs)
+    nd_output_set = set(nd_outputs)
+
+    scalar_exprs: dict[str, str] = {}
+    scalar_decls: list[str] = []
+    vec_values: set[str] = set()
+    cmp_producers: dict[str, tuple[str, str, str]] = {}
+    bool_vec_values: set[str] = set()
+    bool_consts: dict[str, bool] = {}
+
+    used_syms = list(reserved_names)
+
+    def fresh_sym(prefix: str) -> str:
+        sym = allocate_private_symbol(prefix, "", *used_syms)
+        used_syms.append(sym)
+        return sym
+
+    for inp in program.inputs:
+        iname = inp.name
+        if iname in nd_input_set:
+            vec_values.add(iname)
+        elif iname in context.tensors and context.tensors[iname].ndim == 0:
+            s_sym = fresh_sym(f"nt_vs_{iname}")
+            scalar_decls.append(f"float {s_sym} = nt_to_float({iname});")
+            scalar_exprs[iname] = s_sym
+        elif iname in context.shape_params:
+            s_sym = fresh_sym(f"nt_vs_{iname}")
+            scalar_decls.append(f"float {s_sym} = nt_to_float({iname});")
+            scalar_exprs[iname] = s_sym
+
+    # Pre-validate all operations and classify each SSA result
+    planned_steps: list[tuple[str, str, tuple[Any, ...]]] = []
+    store_sources: dict[str, str] = {}
+
+    def is_num(name: str) -> bool:
+        return name in scalar_exprs or name in vec_values
+
+    def check_float_res(op: ssa.Operation) -> bool:
+        if not op.results:
+            return False
+        dt = op.results[0].type.dtype
+        return dt is None or _normalize_dtype(dt) in {"float32", "float16"}
+
+    for op in operations:
+        code = op.opcode
+        if code == "mem.store":
+            if (
+                op.attrs.get("source")
+                or op.attrs.get("indices")
+                or len(op.operands) != 2
+                or op.operands[1] not in nd_output_set
+                or op.operands[1] in store_sources
+                or not is_num(op.operands[0])
+            ):
+                return None
+            store_sources[op.operands[1]] = op.operands[0]
+            continue
+
+        if len(op.results) != 1:
+            return None
+        res = op.results[0].name
+
+        if code == "arith.constant":
+            val = op.attrs.get("value")
+            if isinstance(val, bool):
+                bool_consts[res] = val
+            elif isinstance(val, (int, float)) and math.isfinite(float(val)):
+                scalar_exprs[res] = _c_f32_literal(float(val))
+            else:
+                return None
+            continue
+
+        if code == "tensor.zeros":
+            if not check_float_res(op):
+                return None
+            scalar_exprs[res] = "0.0f"
+            continue
+
+        if code == "tensor.full":
+            if not check_float_res(op):
+                return None
+            if op.operands:
+                if op.operands[0] not in scalar_exprs:
+                    return None
+                scalar_exprs[res] = scalar_exprs[op.operands[0]]
+            else:
+                val = op.attrs.get("value", 0.0)
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                    return None
+                scalar_exprs[res] = _c_f32_literal(float(val))
+            continue
+
+        if code in {"tensor.cast", "arith.cast"}:
+            if len(op.operands) != 1 or not is_num(op.operands[0]):
+                return None
+            raw_dt = op.attrs.get("dtype") or op.results[0].type.dtype
+            if raw_dt is None:
+                return None
+            dt = _normalize_dtype(raw_dt)
+            if dt not in {"float32", "float16"}:
+                return None
+            src = op.operands[0]
+            if src in scalar_exprs:
+                if dt == "float16":
+                    s_sym = fresh_sym("nt_vs_c")
+                    scalar_decls.append(f"float {s_sym} = (float)((half)({scalar_exprs[src]}));")
+                    scalar_exprs[res] = s_sym
+                else:
+                    scalar_exprs[res] = scalar_exprs[src]
+            else:
+                vec_values.add(res)
+                planned_steps.append(("cast_f16" if dt == "float16" else "alias", res, (src,)))
+            continue
+
+        if code in _CMP_MODES:
+            if len(op.operands) != 2:
+                return None
+            lhs, rhs = op.operands
+            if any(
+                context.value_types.get(o, ssa.Type(kind="scalar")).kind == "dtype"
+                or not is_num(o)
+                for o in (lhs, rhs)
+            ):
+                return None
+            cmp_producers[res] = (_CMP_MODES[code], lhs, rhs)
+            continue
+
+        if code in {"arith.and", "arith.bitand", "arith.or", "arith.bitor"}:
+            if len(op.operands) != 2:
+                return None
+            b0, b1 = op.operands
+            if not all(b in cmp_producers or b in bool_vec_values for b in (b0, b1)):
+                return None
+            for b in (b0, b1):
+                if b in cmp_producers and b not in bool_vec_values:
+                    bool_vec_values.add(b)
+                    planned_steps.append(("cmp_to_bool_f32", b, cmp_producers[b]))
+            bool_vec_values.add(res)
+            bop = "bool_and" if code in {"arith.and", "arith.bitand"} else "bool_or"
+            planned_steps.append((bop, res, (b0, b1)))
+            continue
+
+        if code == "arith.not":
+            if len(op.operands) != 1:
+                return None
+            b0 = op.operands[0]
+            if b0 not in cmp_producers and b0 not in bool_vec_values:
+                return None
+            if b0 in cmp_producers and b0 not in bool_vec_values:
+                bool_vec_values.add(b0)
+                planned_steps.append(("cmp_to_bool_f32", b0, cmp_producers[b0]))
+            bool_vec_values.add(res)
+            planned_steps.append(("bool_not", res, (b0,)))
+            continue
+
+        if code == "select.where" or (code in {"call.where", "math.where"} and len(op.operands) == 3):
+            if len(op.operands) != 3 or not check_float_res(op):
+                return None
+            cond, yes, no = op.operands
+            if not (is_num(yes) and is_num(no)):
+                return None
+            if cond in bool_consts:
+                chosen = yes if bool_consts[cond] else no
+                if chosen in scalar_exprs:
+                    scalar_exprs[res] = scalar_exprs[chosen]
+                else:
+                    vec_values.add(res)
+                    planned_steps.append(("alias", res, (chosen,)))
+                continue
+
+            special = _match_special_where(cond, yes, no, op_map)
+            if special is not None and special[1] in vec_values:
+                vec_values.add(res)
+                planned_steps.append((special[0], res, (special[1],)))
+                continue
+
+            if cond in cmp_producers and cond not in bool_vec_values:
+                vec_values.add(res)
+                planned_steps.append(("where_cmp", res, (*cmp_producers[cond], yes, no)))
+                continue
+
+            if cond in bool_vec_values:
+                vec_values.add(res)
+                planned_steps.append(("where_bool_f32", res, (cond, yes, no)))
+                continue
+
+            return None
+
+        if code == "arith.neg":
+            if len(op.operands) != 1 or not check_float_res(op) or not is_num(op.operands[0]):
+                return None
+            src = op.operands[0]
+            if src in scalar_exprs:
+                s_sym = fresh_sym("nt_vs_n")
+                scalar_decls.append(f"float {s_sym} = -({scalar_exprs[src]});")
+                scalar_exprs[res] = s_sym
+            else:
+                vec_values.add(res)
+                planned_steps.append(("neg", res, (src,)))
+            continue
+
+        if code in {"arith.add", "arith.sub", "arith.mul", "arith.multiply", "arith.div", "arith.truediv"}:
+            if len(op.operands) != 2 or not check_float_res(op):
+                return None
+            lhs, rhs = op.operands
+            if not (is_num(lhs) and is_num(rhs)):
+                return None
+            short = {
+                "arith.add": "add",
+                "arith.sub": "sub",
+                "arith.mul": "mul",
+                "arith.multiply": "mul",
+                "arith.div": "div",
+                "arith.truediv": "div",
+            }[code]
+            if lhs in scalar_exprs and rhs in scalar_exprs:
+                op_c = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[short]
+                s_sym = fresh_sym("nt_vs_b")
+                scalar_decls.append(
+                    f"float {s_sym} = ({scalar_exprs[lhs]}) {op_c} ({scalar_exprs[rhs]});"
+                )
+                scalar_exprs[res] = s_sym
+            else:
+                vec_values.add(res)
+                planned_steps.append((short, res, (lhs, rhs)))
+            continue
+
+        if code.startswith(("call.", "math.")):
+            fn = code.split(".", 1)[1]
+            if not check_float_res(op):
+                return None
+            if fn in {"max", "maximum", "min", "minimum"} and len(op.operands) == 2:
+                lhs, rhs = op.operands
+                if not (is_num(lhs) and is_num(rhs)):
+                    return None
+                short = "max" if fn in {"max", "maximum"} else "min"
+                if lhs in scalar_exprs and rhs in scalar_exprs:
+                    c_fn = "max" if short == "max" else "min"
+                    s_sym = fresh_sym("nt_vs_m")
+                    scalar_decls.append(
+                        f"float {s_sym} = {c_fn}({scalar_exprs[lhs]}, {scalar_exprs[rhs]});"
+                    )
+                    scalar_exprs[res] = s_sym
+                else:
+                    vec_values.add(res)
+                    planned_steps.append((short, res, (lhs, rhs)))
+                continue
+
+            if (
+                fn in {"abs", "sqrt", "rsqrt", "exp", "exp2", "log", "log2", "log10", "sigmoid", "cosh"}
+                and len(op.operands) == 1
+                and op.operands[0] in vec_values
+            ):
+                vec_values.add(res)
+                planned_steps.append((fn, res, (op.operands[0],)))
+                continue
+
+        return None
+
+    if set(store_sources.keys()) != nd_output_set:
+        return None
+
+    # Backward dead-step elimination (e.g. `-x` folded into `Abs(x)`)
+    live_vals: set[str] = set(store_sources.values())
+    pruned_rev: list[tuple[str, str, tuple[Any, ...]]] = []
+    for kind, res, args in reversed(planned_steps):
+        if res not in live_vals:
+            continue
+        pruned_rev.append((kind, res, args))
+        for arg in args:
+            if isinstance(arg, str):
+                live_vals.add(arg)
+    planned_steps = list(reversed(pruned_rev))
+
+    # Compute reference counts across planned_steps + store_sources for UB slot reuse
+    ref_counts: Counter[str] = Counter()
+    for kind, _res, args in planned_steps:
+        for arg in args:
+            if isinstance(arg, str) and (arg in vec_values or arg in bool_vec_values):
+                ref_counts[arg] += 1
+    for out_val in store_sources.values():
+        if out_val in vec_values:
+            ref_counts[out_val] += 1
+
+    active_inputs = [n for n in nd_inputs if ref_counts[n] > 0]
+
+    slot_of: dict[str, int] = {}
+    free_slots: list[int] = []
+    num_slots = 0
+
+    def acquire_slot() -> int:
+        nonlocal num_slots
+        if free_slots:
+            return free_slots.pop()
+        idx = num_slots
+        num_slots += 1
+        return idx
+
+    def release_use(val: str) -> None:
+        if val not in slot_of:
+            return
+        ref_counts[val] -= 1
+        if ref_counts[val] <= 0:
+            s = slot_of.pop(val)
+            # Only release if no other alias points to s
+            if s not in slot_of.values():
+                free_slots.append(s)
+
+    for in_name in active_inputs:
+        slot_of[in_name] = acquire_slot()
+
+    scr0 = fresh_sym("nt_vscr0")
+    scr1 = fresh_sym("nt_vscr1")
+    vmask = fresh_sym("nt_vmask")
+    vhalf = fresh_sym("nt_vhalf")
+    vcur = fresh_sym("nt_vcur")
+    valign = fresh_sym("nt_valign")
+    voff = fresh_sym("nt_voff")
+
+    slot_syms: list[str] = []
+
+    def slot_sym(idx: int) -> str:
+        while len(slot_syms) <= idx:
+            slot_syms.append(fresh_sym(f"nt_vf{len(slot_syms)}"))
+        return slot_syms[idx]
+
+    need_mask = False
+    need_half = io_dtype == "float16"
+    body_ops: list[str] = []
+
+    def materialize_vec(operand: str, scratch_sym: str) -> str:
+        if operand in slot_of:
+            return slot_sym(slot_of[operand])
+        body_ops.append(f"Duplicate({scratch_sym}, {scalar_exprs[operand]}, {valign});")
+        body_ops.append("PipeBarrier<PIPE_V>();")
+        return scratch_sym
+
+    for kind, res, args in planned_steps:
+        if kind == "alias":
+            src = args[0]
+            slot_of[res] = slot_of[src]
+            release_use(src)
+            if ref_counts[res] <= 0:
+                s = slot_of.pop(res, None)
+                if s is not None and s not in slot_of.values():
+                    free_slots.append(s)
+            continue
+
+        dst_idx = acquire_slot()
+        dst = slot_sym(dst_idx)
+
+        if kind == "cast_f16":
+            need_half = True
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (
+                    f"Cast({vhalf}, {s0}, RoundMode::CAST_RINT, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Cast({dst}, {vhalf}, RoundMode::CAST_NONE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(args[0])
+        elif kind in {"abs", "relu", "sqrt", "exp", "log"}:
+            fn_c = {"abs": "Abs", "relu": "Relu", "sqrt": "Sqrt", "exp": "Exp", "log": "Ln"}[kind]
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend((f"{fn_c}({dst}, {s0}, {valign});", "PipeBarrier<PIPE_V>();"))
+            release_use(args[0])
+        elif kind == "neg":
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend((f"Muls({dst}, {s0}, -1.0f, {valign});", "PipeBarrier<PIPE_V>();"))
+            release_use(args[0])
+        elif kind == "exp2":
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (
+                    f"Muls({dst}, {s0}, 0.6931471824645996f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Exp({dst}, {dst}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(args[0])
+        elif kind in {"log2", "log10"}:
+            scale = "1.4426950408889634f" if kind == "log2" else "0.4342944819032518f"
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (
+                    f"Ln({dst}, {s0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Muls({dst}, {dst}, {scale}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(args[0])
+        elif kind == "rsqrt":
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (
+                    f"Sqrt({scr0}, {s0}, {valign});",
+                    f"Duplicate({scr1}, 1.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Div({dst}, {scr1}, {scr0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(args[0])
+        elif kind == "sigmoid":
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (
+                    f"Muls({scr0}, {s0}, -1.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Exp({scr0}, {scr0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Adds({scr0}, {scr0}, 1.0f, {valign});",
+                    f"Duplicate({scr1}, 1.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Div({dst}, {scr1}, {scr0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(args[0])
+        elif kind == "cosh":
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (
+                    f"Abs({scr0}, {s0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Muls({scr0}, {scr0}, 0.5f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Exp({scr0}, {scr0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Mul({scr0}, {scr0}, {scr0}, {valign});",
+                    f"Duplicate({scr1}, 1.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Div({dst}, {scr1}, {scr0}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Add({dst}, {scr0}, {dst}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Muls({dst}, {dst}, 0.5f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(args[0])
+        elif kind in {"add", "mul", "max", "min"}:
+            lhs, rhs = args
+            vec_fn = {"add": "Add", "mul": "Mul", "max": "Max", "min": "Min"}[kind]
+            sca_fn = {"add": "Adds", "mul": "Muls", "max": "Maxs", "min": "Mins"}[kind]
+            if lhs in slot_of and rhs in slot_of:
+                body_ops.extend(
+                    (
+                        f"{vec_fn}({dst}, {slot_sym(slot_of[lhs])}, {slot_sym(slot_of[rhs])}, {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                    )
+                )
+            elif lhs in slot_of:
+                body_ops.extend(
+                    (
+                        f"{sca_fn}({dst}, {slot_sym(slot_of[lhs])}, {scalar_exprs[rhs]}, {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                    )
+                )
+            else:
+                body_ops.extend(
+                    (
+                        f"{sca_fn}({dst}, {slot_sym(slot_of[rhs])}, {scalar_exprs[lhs]}, {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                    )
+                )
+            release_use(lhs)
+            release_use(rhs)
+        elif kind == "sub":
+            lhs, rhs = args
+            if lhs in slot_of and rhs in slot_of:
+                body_ops.extend(
+                    (
+                        f"Sub({dst}, {slot_sym(slot_of[lhs])}, {slot_sym(slot_of[rhs])}, {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                    )
+                )
+            elif lhs in slot_of:
+                body_ops.extend(
+                    (
+                        f"Adds({dst}, {slot_sym(slot_of[lhs])}, -({scalar_exprs[rhs]}), {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                    )
+                )
+            else:
+                body_ops.extend(
+                    (
+                        f"Muls({scr0}, {slot_sym(slot_of[rhs])}, -1.0f, {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                        f"Adds({dst}, {scr0}, {scalar_exprs[lhs]}, {valign});",
+                        "PipeBarrier<PIPE_V>();",
+                    )
+                )
+            release_use(lhs)
+            release_use(rhs)
+        elif kind == "div":
+            lhs, rhs = args
+            v_lhs = materialize_vec(lhs, scr0)
+            v_rhs = materialize_vec(rhs, scr1)
+            body_ops.extend((f"Div({dst}, {v_lhs}, {v_rhs}, {valign});", "PipeBarrier<PIPE_V>();"))
+            release_use(lhs)
+            release_use(rhs)
+        elif kind == "cmp_to_bool_f32":
+            need_mask = True
+            cmp_mode, lhs, rhs = args
+            v_lhs = materialize_vec(lhs, scr0)
+            v_rhs = materialize_vec(rhs, scr1)
+            body_ops.extend(
+                (
+                    f"Compare({vmask}, {v_lhs}, {v_rhs}, {cmp_mode}, (uint32_t){valign});",
+                    f"Duplicate({scr0}, 1.0f, {valign});",
+                    f"Duplicate({scr1}, 0.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Select({dst}, {vmask}, {scr0}, {scr1}, SELMODE::VSEL_TENSOR_TENSOR_MODE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(lhs)
+            release_use(rhs)
+        elif kind in {"bool_and", "bool_or"}:
+            b0, b1 = args
+            fn_c = "Mul" if kind == "bool_and" else "Max"
+            body_ops.extend(
+                (
+                    f"{fn_c}({dst}, {slot_sym(slot_of[b0])}, {slot_sym(slot_of[b1])}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(b0)
+            release_use(b1)
+        elif kind == "bool_not":
+            b0 = args[0]
+            body_ops.extend(
+                (
+                    f"Muls({scr0}, {slot_sym(slot_of[b0])}, -1.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Adds({dst}, {scr0}, 1.0f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(b0)
+        elif kind == "where_cmp":
+            need_mask = True
+            cmp_mode, lhs, rhs, yes, no = args
+            v_lhs = materialize_vec(lhs, scr0)
+            v_rhs = materialize_vec(rhs, scr1)
+            body_ops.extend(
+                (
+                    f"Compare({vmask}, {v_lhs}, {v_rhs}, {cmp_mode}, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            v_yes = materialize_vec(yes, scr0)
+            v_no = materialize_vec(no, scr1)
+            body_ops.extend(
+                (
+                    f"Select({dst}, {vmask}, {v_yes}, {v_no}, SELMODE::VSEL_TENSOR_TENSOR_MODE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(lhs)
+            release_use(rhs)
+            release_use(yes)
+            release_use(no)
+        elif kind == "where_bool_f32":
+            need_mask = True
+            cond, yes, no = args
+            body_ops.extend(
+                (
+                    f"Duplicate({scr0}, 0.5f, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Compare({vmask}, {slot_sym(slot_of[cond])}, {scr0}, CMPMODE::GT, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            v_yes = materialize_vec(yes, scr0)
+            v_no = materialize_vec(no, scr1)
+            body_ops.extend(
+                (
+                    f"Select({dst}, {vmask}, {v_yes}, {v_no}, SELMODE::VSEL_TENSOR_TENSOR_MODE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            release_use(cond)
+            release_use(yes)
+            release_use(no)
+        else:
+            return None
+
+        slot_of[res] = dst_idx
+        if ref_counts[res] <= 0:
+            s = slot_of.pop(res)
+            if s not in slot_of.values():
+                free_slots.append(s)
+
+    # Ensure all outputs are in UB slots
+    out_slot_off: dict[str, tuple[str, int]] = {}
+    for out_name in nd_outputs:
+        src_val = store_sources[out_name]
+        if src_val in slot_of:
+            s_idx = slot_of[src_val]
+            out_slot_off[out_name] = (slot_sym(s_idx), s_idx * VEC_F32_SLOT_BYTES)
+        else:
+            s_idx = acquire_slot()
+            s_sym_out = slot_sym(s_idx)
+            body_ops.extend(
+                (
+                    f"Duplicate({s_sym_out}, {scalar_exprs[src_val]}, {valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+            out_slot_off[out_name] = (s_sym_out, s_idx * VEC_F32_SLOT_BYTES)
+
+    # Compute UB offsets and verify strict 176 KiB budget
+    ub_cursor = num_slots * VEC_F32_SLOT_BYTES
+    scr0_off = ub_cursor
+    ub_cursor += VEC_F32_SLOT_BYTES
+    scr1_off = ub_cursor
+    ub_cursor += VEC_F32_SLOT_BYTES
+    mask_off = ub_cursor
+    if need_mask:
+        ub_cursor += VEC_MASK_SLOT_BYTES
+    half_off = ub_cursor
+    if need_half:
+        ub_cursor += VEC_F16_SLOT_BYTES
+
+    if ub_cursor > VEC_UB_BUDGET_BYTES:
+        return None
+
+    # Build runtime contiguity + shape-equality condition
+    vtot = fresh_sym("nt_vtot")
+    vok = fresh_sym("nt_vok")
+    vchunk = fresh_sym("nt_vchunk")
+    vstart = fresh_sym("nt_vstart")
+    vend = fresh_sym("nt_vend")
+
+    tot_expr = c_integer_expr(" * ".join(f"((int64_t)({ax}))" for ax in ref_shape))
+    cond_terms = [can_parallel_sym, f"({vtot} >= 1024)"]
+
+    for name in (*nd_inputs, *nd_outputs):
+        _nd, sh, st, _app = layout_facts[name]
+        if name != ref_name:
+            for ax, rax in zip(sh, ref_shape):
+                if ax != rax:
+                    cond_terms.append(f"(({ax}) == ({rax}))")
+        if st and name in nd_input_set:
+            for axis_i, stride_s in enumerate(st):
+                trailing = " * ".join(f"((int64_t)({n}))" for n in sh[axis_i + 1 :]) or "1"
+                cond_terms.append(f"(({sh[axis_i]}) == 1 || ({stride_s}) == ({trailing}))")
+
+    ub_decls = [
+        f"LocalTensor<float> {slot_sym(i)}(TPosition::VECCALC, {i * VEC_F32_SLOT_BYTES}u, {VEC_TILE_ELEMS});"
+        for i in range(num_slots)
+    ]
+    ub_decls.append(f"LocalTensor<float> {scr0}(TPosition::VECCALC, {scr0_off}u, {VEC_TILE_ELEMS});")
+    ub_decls.append(f"LocalTensor<float> {scr1}(TPosition::VECCALC, {scr1_off}u, {VEC_TILE_ELEMS});")
+    if need_mask:
+        ub_decls.append(f"LocalTensor<uint8_t> {vmask}(TPosition::VECCALC, {mask_off}u, {VEC_TILE_ELEMS});")
+    if need_half:
+        ub_decls.append(f"LocalTensor<half> {vhalf}(TPosition::VECCALC, {half_off}u, {VEC_TILE_ELEMS});")
+
+    elem_bytes = 4 if io_dtype == "float32" else 2
+    copy_in_lines: list[str] = [
+        f"DataCopyExtParams nt_vcp_in{{1, (uint32_t)({vcur} * {elem_bytes}), 0, 0, 0}};",
+        "DataCopyPadExtParams<uint8_t> nt_vpad_in{false, 0, 0, 0};",
+        "PipeBarrier<PIPE_ALL>();",
+    ]
+    for idx_in, in_name in enumerate(active_inputs):
+        in_slot = next(i for i, n in enumerate(active_inputs) if n == in_name)
+        g_sym = f"nt_vgin_{idx_in}"
+        u_sym = f"nt_vuin_{idx_in}"
+        if io_dtype == "float32":
+            s_off = in_slot * VEC_F32_SLOT_BYTES
+            copy_in_lines.extend(
+                (
+                    f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({in_name} + {voff}));",
+                    f"LocalTensor<uint8_t> {u_sym}(TPosition::VECCALC, {s_off}u, {VEC_F32_SLOT_BYTES});",
+                    f"DataCopyPad({u_sym}, {g_sym}, nt_vcp_in, nt_vpad_in);",
+                )
+            )
+        else:
+            copy_in_lines.extend(
+                (
+                    f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({in_name} + {voff}));",
+                    f"LocalTensor<uint8_t> {u_sym}(TPosition::VECCALC, {half_off}u, {VEC_F16_SLOT_BYTES});",
+                    "PipeBarrier<PIPE_ALL>();",
+                    f"DataCopyPad({u_sym}, {g_sym}, nt_vcp_in, nt_vpad_in);",
+                    "PipeBarrier<PIPE_ALL>();",
+                    f"Cast({slot_sym(in_slot)}, {vhalf}, RoundMode::CAST_NONE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                )
+            )
+    copy_in_lines.append("PipeBarrier<PIPE_ALL>();")
+
+    copy_out_lines: list[str] = [
+        "PipeBarrier<PIPE_ALL>();",
+        f"DataCopyExtParams nt_vcp_out{{1, (uint32_t)({vcur} * {elem_bytes}), 0, 0, 0}};",
+    ]
+    for idx_out, out_name in enumerate(nd_outputs):
+        out_s_sym, out_off = out_slot_off[out_name]
+        g_sym = f"nt_vgout_{idx_out}"
+        u_sym = f"nt_vuout_{idx_out}"
+        if io_dtype == "float32":
+            copy_out_lines.extend(
+                (
+                    f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({out_name} + {voff}));",
+                    f"LocalTensor<uint8_t> {u_sym}(TPosition::VECCALC, {out_off}u, {VEC_F32_SLOT_BYTES});",
+                    f"DataCopyPad({g_sym}, {u_sym}, nt_vcp_out);",
+                )
+            )
+        else:
+            copy_out_lines.extend(
+                (
+                    f"Cast({vhalf}, {out_s_sym}, RoundMode::CAST_RINT, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_ALL>();",
+                    f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({out_name} + {voff}));",
+                    f"LocalTensor<uint8_t> {u_sym}(TPosition::VECCALC, {half_off}u, {VEC_F16_SLOT_BYTES});",
+                    f"DataCopyPad({g_sym}, {u_sym}, nt_vcp_out);",
+                    "PipeBarrier<PIPE_ALL>();",
+                )
+            )
+    copy_out_lines.append("PipeBarrier<PIPE_ALL>();")
+
+    loop_body = "\n".join(
+        [
+            f"int32_t {vcur} = (int32_t)(({vend} - {voff}) < {VEC_TILE_ELEMS} ? ({vend} - {voff}) : {VEC_TILE_ELEMS});",
+            f"int32_t {valign} = (({vcur} + 63) / 64) * 64;",
+            *copy_in_lines,
+            *body_ops,
+            *copy_out_lines,
+        ]
+    )
+
+    vec_block = "\n".join(
+        [
+            f"int64_t {vtot} = ({can_parallel_sym}) ? ({tot_expr}) : 0;",
+            f"bool {vok} = {' && '.join(cond_terms)};",
+            f"if ({vok}) {{",
+            *(f"    {ln}" for ln in scalar_decls),
+            *(f"    {ln}" for ln in ub_decls),
+            f"    int64_t {vchunk} = ((({vtot} + {block_step} - 1) / {block_step} + 63) / 64) * 64;",
+            f"    int64_t {vstart} = {block_id} * {vchunk};",
+            f"    int64_t {vend} = {vstart} + {vchunk};",
+            f"    if ({vend} > {vtot}) {{ {vend} = {vtot}; }}",
+            f"    for (int64_t {voff} = {vstart}; {voff} < {vend}; {voff} += {VEC_TILE_ELEMS}) {{",
+            *(f"        {ln}" for ln in loop_body.splitlines()),
+            "    }",
+            "}",
+        ]
+    )
+
+    return vec_block

@@ -93,6 +93,9 @@ class EmitContext:
     reduce_element_memo: dict[tuple[str, tuple[str, ...]], str] = field(
         default_factory=dict
     )
+    load_element_memo: dict[tuple[str, tuple[str, ...]], str] = field(
+        default_factory=dict
+    )
     serial_loop_ancestors: tuple[tuple[str, "EmitContext"], ...] = ()
 
     def child(
@@ -111,6 +114,9 @@ class EmitContext:
             "value_types": self.value_types,
             "lines": self.lines if lines is None else lines,
             "memo": self.memo if memo is None else memo,
+            "load_element_memo": self.load_element_memo
+            if lines is None
+            else dict(self.load_element_memo),
             "scalar_value_coordinates": self.scalar_value_coordinates
             if memo is None
             else {
