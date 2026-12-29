@@ -161,6 +161,14 @@ def _materialize(compilation):
     )
     tuner = None
 
+    has_layout_validator = (
+        build_layout_transfer_validator(
+            getattr(compilation.artifact, "metadata", {}),
+            compilation.launch_abi,
+        )
+        is not None
+    )
+
     if len(candidate_launches) > 1:
         from ninetoothed.auto_tuner import AutoTuner
 
@@ -183,9 +191,10 @@ def _materialize(compilation):
             validate_bindings,
             fast_preprocessor=_build_fast_triton_preprocessor(
                 compilation,
-                check_alias=False,
-                need_public_dict=(validate_bindings is not None),
+                check_alias=has_layout_validator,
+                need_public_dict=False,
             ),
+            fast_direct_safe=True,
         )
     else:
         plain_launch = _attach_direct_dispatch(
@@ -209,9 +218,10 @@ def _materialize(compilation):
             validate_bindings,
             fast_preprocessor=_build_fast_triton_preprocessor(
                 compilation,
-                check_alias=False,
-                need_public_dict=(validate_bindings is not None),
+                check_alias=has_layout_validator,
+                need_public_dict=False,
             ),
+            fast_direct_safe=True,
         )
 
     handle = Handle(compilation, kernel, wrapped, source)
@@ -229,8 +239,9 @@ def _materialize(compilation):
             fast_preprocessor=_build_fast_triton_preprocessor(
                 compilation,
                 check_alias=True,
-                need_public_dict=(validate_bindings is not None),
+                need_public_dict=False,
             ),
+            fast_direct_safe=True,
         )
 
     return handle
@@ -441,90 +452,173 @@ def _build_fast_triton_preprocessor(
     tensor_rules = tuple(tensor_rules)
     scalar_positions = tuple(scalar_positions)
     key_cache = {}
+    span_positions = tuple(dict.fromkeys((*writer_positions, *reader_positions)))
+    span_pos_index = {pos: idx for idx, pos in enumerate(span_positions)}
 
-    def _span(tensor):
-        ptr = tensor.data_ptr()
-        if tensor.is_contiguous():
-            return ptr, ptr + tensor.numel() * tensor.element_size()
-        _, lo, hi = tensor_memory_span(tensor)
-        if lo is None or hi is None:
-            return None
-        return lo, hi
+    def _slow_non_overlap(args):
+        for w_idx in writer_positions:
+            w = args[w_idx]
+            _, w_lo, w_hi = tensor_memory_span(w)
+            if w_lo is None or w_hi is None:
+                return False
+            for r_idx in reader_positions:
+                r = args[r_idx]
+                if r is w:
+                    return False
+                _, r_lo, r_hi = tensor_memory_span(r)
+                if r_lo is None or r_hi is None:
+                    return False
+                if w_lo < r_hi and r_lo < w_hi:
+                    return False
+        return True
 
-    def preprocess(args, kwargs):
-        if kwargs or len(args) != n_public:
-            return None
-
-        expected_dev = None
-        key_parts = [None] * n_public
-
-        for idx, expected_ndim, static_dims, expected_dt in tensor_rules:
-            val = args[idx]
-            if type(val) is not torch_tensor_type:
+    def _populate_cache(fast_tuple, args):
+        if tensor_rules:
+            first_dev = args[tensor_rules[0][0]].device
+            if first_dev.type not in allowed_devices:
                 return None
-            shape = val.shape
-            if len(shape) != expected_ndim:
-                return None
-            if static_dims:
-                for axis, exp_dim in static_dims:
-                    if shape[axis] != exp_dim:
-                        return None
-            dt = val.dtype
-            if expected_dt is not None and dt is not expected_dt:
-                return None
-            dev = val.device
-            if dev.type not in allowed_devices:
-                return None
-            if expected_dev is None:
-                expected_dev = dev
-            elif dev != expected_dev:
-                return None
-            key_parts[idx] = (shape, val.stride(), dt, dev)
-
         for idx in empty_tensor_positions:
             if args[idx].numel() == 0:
                 return None
+        str_key = _triton_specialization_key(compilation, args, {})
+        plan_key = (str_key, n_public, ())
+        contig_bytes = None
+        if span_positions:
+            sizes = []
+            all_contig = True
+            for pos in span_positions:
+                t = args[pos]
+                n_elem = t.numel()
+                if n_elem > 0 and t.is_contiguous():
+                    sizes.append(n_elem * t.element_size())
+                else:
+                    all_contig = False
+                    break
+            if all_contig:
+                contig_bytes = tuple(sizes)
+        entry = (str_key, plan_key, contig_bytes)
+        if len(key_cache) >= _DIRECT_PLAN_CACHE_SIZE:
+            key_cache.pop(next(iter(key_cache)))
+        key_cache[fast_tuple] = entry
+        return entry
 
-        for idx in scalar_positions:
-            val = args[idx]
-            val_type = type(val)
-            if val_type not in _FAST_LITERAL_SCALAR_TYPES:
-                return None
-            if val_type is float and val != val:
-                return None
-            if val_type is complex and (val.real != val.real or val.imag != val.imag):
-                return None
-            key_parts[idx] = (val_type, _runtime_literal_key(val))
+    ns = {
+        "_Tensor": torch_tensor_type,
+        "_SCALAR_TYPES": _FAST_LITERAL_SCALAR_TYPES,
+        "_lit_key": _runtime_literal_key,
+        "_cache": key_cache,
+        "_populate": _populate_cache,
+        "_slow_non_overlap": _slow_non_overlap,
+        "_public_args": public_args,
+    }
+    lines = [
+        "def preprocess(args, kwargs):",
+        f"    if kwargs or len(args) != {n_public}:",
+        "        return None",
+    ]
+    key_exprs = []
+    first_tensor_idx = tensor_rules[0][0] if tensor_rules else None
 
-        if writer_positions and reader_positions:
-            for w_idx in writer_positions:
-                w = args[w_idx]
-                w_span = _span(w)
-                if w_span is None:
-                    return None
-                w_lo, w_hi = w_span
-                for r_idx in reader_positions:
-                    r = args[r_idx]
-                    if r is w:
-                        return None
-                    r_span = _span(r)
-                    if r_span is None:
-                        return None
-                    if w_lo < r_span[1] and r_span[0] < w_hi:
-                        return None
+    for idx, expected_ndim, static_dims, expected_dt in tensor_rules:
+        lines.append(f"    a_{idx} = args[{idx}]")
+        lines.append(f"    if type(a_{idx}) is not _Tensor:")
+        lines.append("        return None")
+        lines.append(f"    sh_{idx} = a_{idx}.shape")
+        lines.append(f"    if len(sh_{idx}) != {expected_ndim}:")
+        lines.append("        return None")
+        for axis, exp_dim in static_dims:
+            lines.append(f"    if sh_{idx}[{axis}] != {exp_dim}:")
+            lines.append("        return None")
+        lines.append(f"    dt_{idx} = a_{idx}.dtype")
+        if expected_dt is not None:
+            dt_var = f"_exp_dt_{idx}"
+            ns[dt_var] = expected_dt
+            lines.append(f"    if dt_{idx} is not {dt_var}:")
+            lines.append("        return None")
+        if idx == first_tensor_idx:
+            lines.append(f"    dev_0 = a_{idx}.device")
+            key_exprs.extend((f"sh_{idx}", f"a_{idx}.stride()", f"dt_{idx}", "dev_0"))
+        else:
+            lines.append(f"    if a_{idx}.device != dev_0:")
+            lines.append("        return None")
+            key_exprs.extend((f"sh_{idx}", f"a_{idx}.stride()", f"dt_{idx}"))
 
-        fast_tuple = tuple(key_parts)
-        str_key = key_cache.get(fast_tuple)
-        if str_key is None:
-            str_key = _triton_specialization_key(compilation, args, kwargs)
-            if len(key_cache) >= _DIRECT_PLAN_CACHE_SIZE:
-                key_cache.pop(next(iter(key_cache)))
-            key_cache[fast_tuple] = str_key
+    for idx in scalar_positions:
+        lines.append(f"    sc_{idx} = args[{idx}]")
+        lines.append(f"    st_{idx} = type(sc_{idx})")
+        lines.append(f"    if st_{idx} not in _SCALAR_TYPES:")
+        lines.append("        return None")
+        lines.append(f"    if st_{idx} is float and sc_{idx} != sc_{idx}:")
+        lines.append("        return None")
+        lines.append(
+            f"    if st_{idx} is complex and (sc_{idx}.real != sc_{idx}.real or sc_{idx}.imag != sc_{idx}.imag):"
+        )
+        lines.append("        return None")
+        key_exprs.extend((f"st_{idx}", f"_lit_key(sc_{idx})"))
 
-        public = dict(zip(public_args, args)) if need_public_dict else None
-        return str_key, public
+    tuple_expr = "(" + ", ".join(key_exprs) + ("," if len(key_exprs) == 1 else "") + ")"
+    lines.append(f"    ft = {tuple_expr}")
+    lines.append("    entry = _cache.get(ft)")
+    lines.append("    if entry is None:")
+    lines.append("        entry = _populate(ft, args)")
+    lines.append("        if entry is None:")
+    lines.append("            return None")
 
+    if writer_positions and reader_positions:
+        lines.append("    cb = entry[2]")
+        lines.append("    if cb is not None:")
+        for pos in span_positions:
+            lines.append(f"        ptr_{pos} = a_{pos}.data_ptr()")
+        for w_idx in writer_positions:
+            w_bi = span_pos_index[w_idx]
+            for r_idx in reader_positions:
+                r_bi = span_pos_index[r_idx]
+                lines.append(
+                    f"        if ptr_{w_idx} < ptr_{r_idx} + cb[{r_bi}] and ptr_{r_idx} < ptr_{w_idx} + cb[{w_bi}]:"
+                )
+                lines.append("            return None")
+        lines.append("    elif not _slow_non_overlap(args):")
+        lines.append("        return None")
+
+    if need_public_dict:
+        lines.append("    return entry[0], dict(zip(_public_args, args)), entry[1]")
+    else:
+        lines.append("    return entry[0], None, entry[1]")
+
+    id_exprs = [f"id(args[{idx}])" for idx, _, _, _ in tensor_rules]
+    for idx in scalar_positions:
+        id_exprs.append(f"(type(args[{idx}]), _lit_key(args[{idx}]))")
+    id_tuple_expr = (
+        "(" + ", ".join(id_exprs) + ("," if len(id_exprs) == 1 else "") + ")"
+    )
+    lines.append(f"def fast_ids(args):\n    return {id_tuple_expr}")
+
+    exec(compile("\n".join(lines), "<ninetoothed-fast-triton-pre>", "exec"), ns)
+
+    raw_preprocess = ns["preprocess"]
+    fast_ids_fn = ns["fast_ids"]
+
+    track_positions = tuple(
+        pos_by_name[name]
+        for name in abi.outputs
+        if name in pos_by_name and pos_by_name[name] in tensor_pos_set
+    )
+    if not track_positions and tensor_rules:
+        track_positions = (tensor_rules[-1][0],)
+
+    def preprocess(args, kwargs):
+        res = raw_preprocess(args, kwargs)
+        if res is None:
+            return None
+        return res[0], res[1]
+
+    preprocess._ninetoothed_fast_raw = raw_preprocess
+    preprocess._ninetoothed_fast_ids = fast_ids_fn
+    preprocess._ninetoothed_track_positions = track_positions
     return preprocess
+
+
+_EMPTY_KWARGS = {}
 
 
 def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
@@ -532,6 +626,12 @@ def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
 
     direct_eligible = abi.named_layout is None and not any(
         binding.kind.startswith("jagged_") for binding in abi.kernel_args
+    )
+    has_outputs = bool(abi.outputs)
+    first_output_pos = (
+        abi.public_args.index(abi.outputs[0])
+        if has_outputs and abi.outputs[0] in abi.public_args
+        else None
     )
     direct_plans = {}
 
@@ -587,17 +687,46 @@ def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
 
         result = invocation_plan((), args, kwargs)
 
-        if result is not None and not abi.outputs:
+        if result is not None and not has_outputs:
             return result
         if public is not None:
             return _first_output(abi, public)
         return _first_output_from_call(abi, args, kwargs)
 
+    def try_direct_fast(plan_key, args):
+        entry = direct_plans.get(plan_key)
+
+        if entry is None:
+            return _DIRECT_PLAN_MISS
+
+        result = entry[1].call(args, _EMPTY_KWARGS)
+
+        if not has_outputs:
+            return result
+        if first_output_pos is not None:
+            return args[first_output_pos]
+        return _first_output_from_call(abi, args, _EMPTY_KWARGS)
+
     wrapped._ninetoothed_has_direct = lambda: bool(direct_plans)
     wrapped._ninetoothed_record_direct = record_direct
     wrapped._ninetoothed_try_direct = try_direct
+    wrapped._ninetoothed_try_direct_fast = try_direct_fast
 
     return wrapped
+
+
+def _capture_track_refs(args, track_positions):
+    if len(track_positions) == 1:
+        return (weakref.ref(args[track_positions[0]]),)
+    return tuple(weakref.ref(args[pos]) for pos in track_positions)
+
+
+def _track_refs_alive(refs):
+    if not refs:
+        return False
+    if len(refs) == 1:
+        return refs[0]() is not None
+    return all(ref() is not None for ref in refs)
 
 
 def _single_triton_runtime_launch(
@@ -606,6 +735,7 @@ def _single_triton_runtime_launch(
     validate_bindings=None,
     *,
     fast_preprocessor=None,
+    fast_direct_safe=False,
 ):
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
@@ -621,10 +751,23 @@ def _single_triton_runtime_launch(
     active = None
     last_unprepared_identity = None
     last_unprepared_refs = ()
+    last_fast_ids = None
+    last_fast_refs = ()
     has_direct = getattr(launch, "_ninetoothed_has_direct", None)
     record_direct = getattr(launch, "_ninetoothed_record_direct", None)
     try_direct = getattr(launch, "_ninetoothed_try_direct", None)
+    try_direct_fast = getattr(launch, "_ninetoothed_try_direct_fast", None)
     direct_check_enabled = record_direct is not None and try_direct is not None
+    fast_raw = getattr(fast_preprocessor, "_ninetoothed_fast_raw", None)
+    fast_ids_fn = getattr(fast_preprocessor, "_ninetoothed_fast_ids", None)
+    fast_track_pos = getattr(
+        fast_preprocessor, "_ninetoothed_track_positions", ()
+    )
+    use_fast_direct = (
+        try_direct_fast is not None
+        and fast_raw is not None
+        and (fast_direct_safe or validate_bindings is None)
+    )
     prepared_calls = {}
 
     def evict(identity, token):
@@ -671,51 +814,98 @@ def _single_triton_runtime_launch(
 
     def verified(*args, **kwargs):
         nonlocal last_unprepared_identity, last_unprepared_refs
+        nonlocal last_fast_ids, last_fast_refs
         active_snapshot = active
-        active_identity_snapshot = active_identity
-        call_key = (
-            active_snapshot.guard.call_key(args, kwargs)
-            if active_snapshot is not None
-            and active_snapshot.guard.two_tensor_state is not None
-            else None
-        )
-        identity = (
-            _two_tensor_call_identity(call_key)
-            if call_key is not None
-            else _runtime_call_identity(args, kwargs)
-        )
+        if active_snapshot is not None or prepared_calls:
+            active_identity_snapshot = active_identity
+            call_key = (
+                active_snapshot.guard.call_key(args, kwargs)
+                if active_snapshot is not None
+                and active_snapshot.guard.two_tensor_state is not None
+                else None
+            )
+            identity = (
+                _two_tensor_call_identity(call_key)
+                if call_key is not None
+                else _runtime_call_identity(args, kwargs)
+            )
 
-        if (
-            active_snapshot is not None
-            and identity == active_identity_snapshot
-            and active_snapshot.matches(
+            if (
+                active_snapshot is not None
+                and identity == active_identity_snapshot
+                and active_snapshot.matches(
+                    args,
+                    kwargs,
+                    identity_verified=True,
+                    call_key=call_key,
+                )
+            ):
+                return active_snapshot.invoker(
+                    active_snapshot,
+                    args,
+                    kwargs,
+                )
+
+            cached = prepared_calls.pop(identity, None)
+
+            if cached is not None and cached.matches(
                 args,
                 kwargs,
                 identity_verified=True,
                 call_key=call_key,
-            )
+            ):
+                prepared_calls[identity] = cached
+                activate(identity, cached)
+
+                return cached.invoker(cached, args, kwargs)
+
+        force_prepare = False
+        if (
+            direct_check_enabled
+            and has_direct is not None
+            and has_direct()
+            and fast_preprocessor is not None
+            and not last_unprepared_refs
         ):
-            return active_snapshot.invoker(
-                active_snapshot,
-                args,
-                kwargs,
-            )
-
-        cached = prepared_calls.pop(identity, None)
-
-        if cached is not None and cached.matches(
-            args,
-            kwargs,
-            identity_verified=True,
-            call_key=call_key,
-        ):
-            prepared_calls[identity] = cached
-            activate(identity, cached)
-
-            return cached.invoker(cached, args, kwargs)
+            if use_fast_direct:
+                raw_res = fast_raw(args, kwargs)
+                if raw_res is not None:
+                    f_ids = fast_ids_fn(args)
+                    if f_ids == last_fast_ids and _track_refs_alive(last_fast_refs):
+                        last_fast_ids = None
+                        last_fast_refs = ()
+                        force_prepare = True
+                    else:
+                        hit = try_direct_fast(raw_res[2], args)
+                        if hit is not _DIRECT_PLAN_MISS:
+                            if fast_track_pos:
+                                last_fast_ids = f_ids
+                                last_fast_refs = _capture_track_refs(
+                                    args, fast_track_pos
+                                )
+                            return hit
+            else:
+                fast_res = fast_preprocessor(args, kwargs)
+                if fast_res is not None:
+                    raw_identity = _runtime_call_identity(args, kwargs)
+                    if (
+                        raw_identity == last_fast_ids
+                        and _track_refs_alive(last_fast_refs)
+                    ):
+                        last_fast_ids = None
+                        last_fast_refs = ()
+                        force_prepare = True
+                    else:
+                        key, fast_public = fast_res
+                        plan_key = (key, len(args), ())
+                        hit = try_direct(plan_key, args, kwargs, fast_public)
+                        if hit is not _DIRECT_PLAN_MISS:
+                            last_fast_ids = raw_identity
+                            last_fast_refs = _plain_tensor_weakrefs(args, kwargs)
+                            return hit
 
         raw_identity = _runtime_call_identity(args, kwargs)
-        is_live_repeat = (
+        is_live_repeat = force_prepare or (
             raw_identity == last_unprepared_identity
             and bool(last_unprepared_refs)
             and all(ref() is not None for ref in last_unprepared_refs)
@@ -727,20 +917,6 @@ def _single_triton_runtime_launch(
             and has_direct()
             and not is_live_repeat
         ):
-            fast_res = (
-                fast_preprocessor(args, kwargs)
-                if fast_preprocessor is not None
-                else None
-            )
-            if fast_res is not None:
-                key, fast_public = fast_res
-                plan_key = (key, len(args), ())
-                hit = try_direct(plan_key, args, kwargs, fast_public)
-                if hit is not _DIRECT_PLAN_MISS:
-                    last_unprepared_identity = raw_identity
-                    last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
-                    return hit
-
             public = _public_values(
                 compilation.launch_abi,
                 args,
@@ -760,6 +936,8 @@ def _single_triton_runtime_launch(
             hit = try_direct(plan_key, args, kwargs, public)
 
             if hit is not _DIRECT_PLAN_MISS:
+                last_fast_ids = None
+                last_fast_refs = ()
                 last_unprepared_identity = raw_identity
                 last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
                 return hit
@@ -767,6 +945,8 @@ def _single_triton_runtime_launch(
             prepared = launch._ninetoothed_prepare(args, kwargs, public=public)
             record_direct(plan_key, args, kwargs, prepared)
         else:
+            last_fast_ids = None
+            last_fast_refs = ()
             last_unprepared_identity = None
             last_unprepared_refs = ()
             prepared = launch._ninetoothed_prepare(args, kwargs)
@@ -923,6 +1103,225 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
 
         return None
 
+    def _supports_ck_fast_launch(grid_val):
+        if (
+            callable(grid_val)
+            or not isinstance(grid_val, tuple)
+            or not (1 <= len(grid_val) <= 3)
+        ):
+            return False
+        if any(isinstance(g, bool) or not isinstance(g, int) or g <= 0 for g in grid_val):
+            return False
+        try:
+            from triton.runtime.jit import JITFunction
+        except ImportError:
+            return False
+        if not isinstance(kernel, JITFunction):
+            return False
+        run_code = getattr(getattr(kernel, "run", None), "__code__", None)
+        co_names = getattr(run_code, "co_names", ())
+        return "device_caches" in co_names and "packed_metadata" in co_names
+
+    def _try_compile_ck_launcher(
+        grid_val,
+        planned_args,
+        planned_kwargs,
+        fallback_fn,
+        sample_args,
+        sample_kwargs,
+    ):
+        try:
+            import torch
+            from triton import knobs
+            from triton.runtime.driver import driver
+            from triton.runtime.jit import compute_cache_key
+
+            if getattr(kernel, "pre_run_hooks", None) or getattr(kernel, "debug", False):
+                return None
+            if (
+                knobs.runtime.debug
+                or knobs.compilation.instrumentation_mode
+                or bool(knobs.runtime.launch_enter_hook)
+                or bool(knobs.runtime.launch_exit_hook)
+            ):
+                return None
+
+            dev = driver.active.get_current_device()
+            cache_entry = kernel.device_caches.get(dev)
+            if not cache_entry or len(cache_entry) != 5:
+                return None
+            kernel_cache, kernel_key_cache, _target, _backend, binder = cache_entry
+
+            sample_resolved_args = tuple(
+                v.resolve((), sample_args, sample_kwargs) for v in planned_args
+            )
+            sample_resolved_kwargs = {
+                k: v.resolve((), sample_args, sample_kwargs) for k, v in planned_kwargs
+            }
+            binder_kwargs = dict(sample_resolved_kwargs)
+            binder_kwargs["debug"] = False
+            binder_kwargs["instrumentation_mode"] = ""
+            bound_args, specialization, options = binder(
+                *sample_resolved_args, **binder_kwargs
+            )
+            ck_key = compute_cache_key(kernel_key_cache, specialization, options)
+            ck = kernel_cache.get(ck_key)
+            if ck is None or hasattr(ck, "result"):
+                return None
+
+            ck_run = getattr(ck, "run", None)
+            ck_func = getattr(ck, "function", None)
+            ck_packed = getattr(ck, "packed_metadata", None)
+            if ck_run is None or ck_func is None or ck_packed is None:
+                return None
+
+            sig_names = tuple(getattr(kernel, "arg_names", None) or kernel.signature.parameters.keys())
+            if (
+                tuple(bound_args.keys()) != sig_names
+                or len(planned_args) > len(sig_names)
+            ):
+                return None
+            kw_plan_map = dict(planned_kwargs)
+            if any(name in kw_plan_map for name in sig_names[: len(planned_args)]):
+                return None
+
+            ordered_plan = []
+            for idx, pname in enumerate(sig_names):
+                if idx < len(planned_args):
+                    p = planned_args[idx]
+                elif pname in kw_plan_map:
+                    p = kw_plan_map[pname]
+                else:
+                    p = Literal(bound_args[pname])
+                resolved_val = p.resolve((), sample_args, sample_kwargs)
+                bound_val = bound_args[pname]
+                if isinstance(bound_val, torch.Tensor):
+                    if resolved_val is not bound_val:
+                        return None
+                elif type(resolved_val) is not type(bound_val) or resolved_val != bound_val:
+                    return None
+                ordered_plan.append((p, bound_val))
+
+            grid_0 = int(grid_val[0])
+            grid_1 = int(grid_val[1]) if len(grid_val) > 1 else 1
+            grid_2 = int(grid_val[2]) if len(grid_val) > 2 else 1
+
+            ns = {
+                "_get_dev": driver.active.get_current_device,
+                "_get_stream": driver.active.get_current_stream,
+                "_knobs_rt": knobs.runtime,
+                "_knobs_comp": knobs.compilation,
+                "_ck_run": ck_run,
+                "_ck_func": ck_func,
+                "_ck_packed": ck_packed,
+                "_exp_dev": dev,
+                "_fallback": fallback_fn,
+                "_Tensor": torch.Tensor,
+                "_MISSING": object(),
+            }
+            outer_conds = [
+                "dev == _exp_dev",
+                "not _knobs_rt.launch_enter_hook",
+                "not _knobs_rt.launch_exit_hook",
+                "not _knobs_rt.debug",
+                "not _knobs_comp.instrumentation_mode",
+            ]
+            used_globals = getattr(kernel, "used_global_vals", None) or {}
+            for g_idx, ((g_name, _), (g_val, g_dict)) in enumerate(
+                used_globals.items()
+            ):
+                ns[f"_gd_{g_idx}"] = g_dict
+                ns[f"_gv_{g_idx}"] = g_val
+                outer_conds.append(
+                    f"_gd_{g_idx}.get({g_name!r}, _MISSING) == _gv_{g_idx}"
+                )
+
+            arg_bind_lines = []
+            arg_guards = []
+            call_arg_exprs = []
+
+            for idx, (p, bound_val) in enumerate(ordered_plan):
+                if isinstance(p, Literal):
+                    lit_name = f"_lit_{idx}"
+                    ns[lit_name] = p.value
+                    call_arg_exprs.append(lit_name)
+                elif isinstance(p, CallRef):
+                    src_expr = (
+                        f"_args[{p.key!r}]"
+                        if p.kind == "positional"
+                        else f"_kwargs[{p.key!r}]"
+                    )
+                    loc_name = f"v_{idx}"
+                    arg_bind_lines.append(f"        {loc_name} = {src_expr}")
+                    call_arg_exprs.append(loc_name)
+                    if isinstance(bound_val, torch.Tensor):
+                        ptr = bound_val.data_ptr()
+                        if ptr == 0:
+                            return None
+                        dt_name = f"_dt_{idx}"
+                        ns[dt_name] = bound_val.dtype
+                        arg_bind_lines.append(f"        p_{idx} = {loc_name}.data_ptr()")
+                        if (ptr & 15) == 0:
+                            arg_guards.extend(
+                                (
+                                    f"type({loc_name}) is _Tensor",
+                                    f"{loc_name}.dtype is {dt_name}",
+                                    f"(p_{idx} & 15) == 0",
+                                    f"p_{idx} != 0",
+                                )
+                            )
+                        else:
+                            arg_guards.extend(
+                                (
+                                    f"type({loc_name}) is _Tensor",
+                                    f"{loc_name}.dtype is {dt_name}",
+                                    f"(p_{idx} & 15) != 0",
+                                )
+                            )
+                    elif type(bound_val) in (int, bool, float, str):
+                        if type(bound_val) is float and bound_val != bound_val:
+                            return None
+                        st_name = f"_st_{idx}"
+                        sv_name = f"_sv_{idx}"
+                        ns[st_name] = type(bound_val)
+                        ns[sv_name] = bound_val
+                        arg_guards.extend(
+                            (
+                                f"type({loc_name}) is {st_name}",
+                                f"{loc_name} == {sv_name}",
+                            )
+                        )
+                    else:
+                        return None
+                else:
+                    return None
+
+            lines = [
+                "def fast_ck_invoke(_args, _kwargs):",
+                "    dev = _get_dev()",
+                f"    if {' and '.join(outer_conds)}:",
+            ]
+            lines.extend(arg_bind_lines)
+            if arg_guards:
+                lines.append(f"        if {' and '.join(arg_guards)}:")
+                lines.append(
+                    f"            _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None, {', '.join(call_arg_exprs)})"
+                )
+                lines.append("            return")
+            else:
+                lines.append(
+                    f"        _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None, {', '.join(call_arg_exprs)})"
+                )
+                lines.append("        return")
+            lines.append("    _fallback(_args, _kwargs)")
+            exec(
+                compile("\n".join(lines), "<ninetoothed-triton-ck-invoke>", "exec"),
+                ns,
+            )
+            return ns["fast_ck_invoke"]
+        except Exception:  # noqa: BLE001
+            return None
+
     def build_direct_invocation(function, args, kwargs):
         namespace = {"_function": function}
         expressions = []
@@ -955,7 +1354,7 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                 bound_kernel = kernel[grid]
 
                 def capture(*args, **kwargs):
-                    calls.append((bound_kernel, args, kwargs))
+                    calls.append((bound_kernel, grid, args, kwargs))
 
                 return capture
 
@@ -978,7 +1377,7 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
         if len(calls) != 1:
             return None
 
-        bound_kernel, args, kwargs = calls[0]
+        bound_kernel, grid_val, args, kwargs = calls[0]
         planned_args = tuple(
             plan_value(value, values, static_values, call_sources) for value in args
         )
@@ -1010,7 +1409,28 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
             planned_call.kwargs,
         )
 
-        return InvocationPlan(direct_call, False)
+        if not _supports_ck_fast_launch(grid_val):
+            return InvocationPlan(direct_call, False)
+
+        plan_box = [None]
+
+        def promote_on_first_call(_args, _kwargs):
+            direct_call(_args, _kwargs)
+            promoted = _try_compile_ck_launcher(
+                grid_val,
+                planned_call.args,
+                planned_call.kwargs,
+                direct_call,
+                _args,
+                _kwargs,
+            )
+            target_call = promoted if promoted is not None else direct_call
+            if plan_box[0] is not None:
+                object.__setattr__(plan_box[0], "call", target_call)
+
+        plan = InvocationPlan(promote_on_first_call, False)
+        plan_box[0] = plan
+        return plan
 
     # ---- Static call-shape baking ------------------------------------------
     # `prepare` above is a dry run of the generated launch wrapper followed by a
@@ -1164,6 +1584,7 @@ def _tuned_runtime_launch(
     validate_bindings=None,
     *,
     fast_preprocessor=None,
+    fast_direct_safe=False,
 ):
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
@@ -1178,6 +1599,19 @@ def _tuned_runtime_launch(
     active = None
     last_unprepared_identity = None
     last_unprepared_refs = ()
+    last_fast_ids = None
+    last_fast_refs = ()
+    peek_best_fn = getattr(tuner, "peek_best", None)
+    if not callable(peek_best_fn):
+        peek_best_fn = None
+    fast_raw = getattr(fast_preprocessor, "_ninetoothed_fast_raw", None)
+    fast_ids_fn = getattr(fast_preprocessor, "_ninetoothed_fast_ids", None)
+    fast_track_pos = getattr(
+        fast_preprocessor, "_ninetoothed_track_positions", ()
+    )
+    use_fast_direct = fast_raw is not None and (
+        fast_direct_safe or validate_bindings is None
+    )
     prepared_calls = {}
 
     def evict(identity, token):
@@ -1225,67 +1659,118 @@ def _tuned_runtime_launch(
 
     def launch(*args, **kwargs):
         nonlocal last_unprepared_identity, last_unprepared_refs
+        nonlocal last_fast_ids, last_fast_refs
         active_snapshot = active
-        active_identity_snapshot = active_identity
-        identity = _runtime_call_identity(args, kwargs)
+        cached = None
+        identity = None
 
-        if (
-            active_snapshot is not None
-            and identity == active_identity_snapshot
-            and active_snapshot[2].matches(
+        if active_snapshot is not None or prepared_calls:
+            active_identity_snapshot = active_identity
+            identity = _runtime_call_identity(args, kwargs)
+
+            if (
+                active_snapshot is not None
+                and identity == active_identity_snapshot
+                and active_snapshot[2].matches(
+                    args,
+                    kwargs,
+                    identity_verified=True,
+                )
+            ):
+                return active_snapshot[1]._ninetoothed_invoke_prepared(
+                    active_snapshot[2],
+                    args,
+                    kwargs,
+                )
+
+            cached = prepared_calls.pop(identity, None)
+
+            if cached is not None and cached[2].matches(
                 args,
                 kwargs,
                 identity_verified=True,
-            )
-        ):
-            return active_snapshot[1]._ninetoothed_invoke_prepared(
-                active_snapshot[2],
-                args,
-                kwargs,
-            )
+            ):
+                prepared_calls[identity] = cached
+                activate(identity, cached)
 
-        cached = prepared_calls.pop(identity, None)
+                return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
 
-        if cached is not None and cached[2].matches(
-            args,
-            kwargs,
-            identity_verified=True,
-        ):
-            prepared_calls[identity] = cached
-            activate(identity, cached)
-
-            return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
-
-        peek_best = getattr(tuner, "peek_best", None)
-        is_live_repeat = (
-            identity == last_unprepared_identity
-            and bool(last_unprepared_refs)
-            and all(ref() is not None for ref in last_unprepared_refs)
-        )
-
+        force_prepare = False
         if (
             fast_preprocessor is not None
-            and callable(peek_best)
-            and not is_live_repeat
+            and peek_best_fn is not None
+            and not last_unprepared_refs
         ):
-            fast_res = fast_preprocessor(args, kwargs)
-            if fast_res is not None:
-                fast_key, fast_public = fast_res
-                fast_selected = peek_best(fast_key)
-                if fast_selected is not None:
-                    try_direct = getattr(fast_selected, "_ninetoothed_try_direct", None)
-                    if try_direct is not None:
-                        hit = try_direct(
-                            (fast_key, len(args), ()),
-                            args,
-                            kwargs,
-                            fast_public,
-                        )
-                        if hit is not _DIRECT_PLAN_MISS:
-                            last_unprepared_identity = identity
-                            last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
-                            record(fast_selected)
-                            return hit
+            if use_fast_direct:
+                raw_res = fast_raw(args, kwargs)
+                if raw_res is not None:
+                    fast_selected = peek_best_fn(raw_res[0])
+                    if fast_selected is not None:
+                        f_ids = fast_ids_fn(args)
+                        if f_ids == last_fast_ids and _track_refs_alive(last_fast_refs):
+                            last_fast_ids = None
+                            last_fast_refs = ()
+                            force_prepare = True
+                        else:
+                            try_fast = getattr(
+                                fast_selected, "_ninetoothed_try_direct_fast", None
+                            )
+                            if try_fast is not None:
+                                hit = try_fast(raw_res[2], args)
+                            else:
+                                try_d = getattr(
+                                    fast_selected, "_ninetoothed_try_direct", None
+                                )
+                                hit = (
+                                    try_d(raw_res[2], args, kwargs, raw_res[1])
+                                    if try_d is not None
+                                    else _DIRECT_PLAN_MISS
+                                )
+                            if hit is not _DIRECT_PLAN_MISS:
+                                if fast_track_pos:
+                                    last_fast_ids = f_ids
+                                    last_fast_refs = _capture_track_refs(
+                                        args, fast_track_pos
+                                    )
+                                handle._selected_tuning_candidate = (
+                                    candidates_by_launch[fast_selected]
+                                )
+                                return hit
+            else:
+                fast_res = fast_preprocessor(args, kwargs)
+                if fast_res is not None:
+                    fast_key, fast_public = fast_res
+                    fast_selected = peek_best_fn(fast_key)
+                    if fast_selected is not None:
+                        if identity is None:
+                            identity = _runtime_call_identity(args, kwargs)
+                        if identity == last_fast_ids and _track_refs_alive(
+                            last_fast_refs
+                        ):
+                            last_fast_ids = None
+                            last_fast_refs = ()
+                            force_prepare = True
+                        else:
+                            try_direct = getattr(
+                                fast_selected, "_ninetoothed_try_direct", None
+                            )
+                            if try_direct is not None:
+                                hit = try_direct(
+                                    (fast_key, len(args), ()),
+                                    args,
+                                    kwargs,
+                                    fast_public,
+                                )
+                                if hit is not _DIRECT_PLAN_MISS:
+                                    last_fast_ids = identity
+                                    last_fast_refs = _plain_tensor_weakrefs(
+                                        args, kwargs
+                                    )
+                                    record(fast_selected)
+                                    return hit
+
+        if identity is None:
+            identity = _runtime_call_identity(args, kwargs)
 
         public = _public_values(
             compilation.launch_abi,
@@ -1344,10 +1829,8 @@ def _tuned_runtime_launch(
 
             return result
 
-        peek_best = getattr(tuner, "peek_best", None)
-
-        if selected is None and not alias_signature and callable(peek_best):
-            selected = peek_best(key)
+        if selected is None and not alias_signature and peek_best_fn is not None:
+            selected = peek_best_fn(key)
 
         plan_key = (key, len(args), tuple(kwargs) if kwargs else ())
 
@@ -1370,7 +1853,7 @@ def _tuned_runtime_launch(
 
             return result
 
-        is_live_repeat = (
+        is_live_repeat = force_prepare or (
             identity == last_unprepared_identity
             and bool(last_unprepared_refs)
             and all(ref() is not None for ref in last_unprepared_refs)
@@ -1381,11 +1864,15 @@ def _tuned_runtime_launch(
             if try_direct is not None:
                 hit = try_direct(plan_key, args, kwargs, public)
                 if hit is not _DIRECT_PLAN_MISS:
+                    last_fast_ids = None
+                    last_fast_refs = ()
                     last_unprepared_identity = identity
                     last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
                     record(selected)
                     return hit
 
+        last_fast_ids = None
+        last_fast_refs = ()
         last_unprepared_identity = None
         last_unprepared_refs = ()
 

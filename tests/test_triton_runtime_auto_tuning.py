@@ -1600,4 +1600,50 @@ def test_triton_fast_preprocessor_bypasses_public_values_and_falls_back_safely(
         launch(x, torch.empty(16, dtype=torch.int32))
 
 
+@pytest.mark.parametrize("device", get_available_devices())
+def test_triton_compiled_kernel_fast_launcher_and_hook_fallback(device, monkeypatch):
+    handle = ninetoothed.make(
+        _arrangement,
+        _application,
+        tuple(Tensor(shape=(256,), dtype=ninetoothed.float32) for _ in range(3)),
+        backend="triton",
+        kernel_name=f"ck_fast_launch_{uuid.uuid4().hex}",
+        max_num_configs=1,
+    )
+    a = torch.randn(256, device=device, dtype=torch.float32)
+    b = torch.randn(256, device=device, dtype=torch.float32)
+
+    # Warmup and exercise disposable steady-state launches
+    for _ in range(4):
+        out = torch.empty_like(a)
+        assert handle(a, b, out) is out
+        assert torch.allclose(out, a + b)
+
+    # Unaligned slice (offset +1 float = +4 bytes) must execute accurately via fallback
+    raw_buf = torch.randn(257, device=device, dtype=torch.float32)
+    out_buf = torch.empty(257, device=device, dtype=torch.float32)
+    unaligned_a = raw_buf[1:]
+    unaligned_out = out_buf[1:]
+    assert handle(unaligned_a, b, unaligned_out) is unaligned_out
+    assert torch.allclose(unaligned_out, unaligned_a + b)
+
+    # Installing a Triton runtime launch_enter_hook must transparently fall back to JITFunction.run
+    try:
+        from triton import knobs
+    except ImportError:
+        return
+
+    hook_events = []
+    monkeypatch.setattr(
+        knobs.runtime,
+        "launch_enter_hook",
+        lambda _meta: hook_events.append("entered"),
+    )
+    hook_out = torch.empty_like(a)
+    assert handle(a, b, hook_out) is hook_out
+    assert torch.allclose(hook_out, a + b)
+    assert hook_events
+
+
+
 
