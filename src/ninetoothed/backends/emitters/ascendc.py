@@ -204,6 +204,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 storage=storage,
                 budget=ASCENDC_TILE_ARENA_BUDGET,
                 inline_elementwise=True,
+                max_dynamic_extent=4096,
             )
         except ValueError as error:
             context.lowering_plans["scalar_tile_rejection"] = str(error)
@@ -240,9 +241,14 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         context.lowering_plans["nonoverlap_guard"] = nonoverlap_guard
 
         if plan is not None and nonoverlap_guard != "false":
+            effective_tile_guard = (
+                f"({nonoverlap_guard}) && ({plan.guard})"
+                if plan.guard
+                else nonoverlap_guard
+            )
             context.lowering_plans["scalar_tiles"] = (
                 plan,
-                nonoverlap_guard,
+                effective_tile_guard,
                 tuple(arena),
             )
             context.scheduled_metadata["ascendc_scalar_tile_storage"] = {
@@ -250,7 +256,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 "estimated_storage_bytes": plan.scratch_bytes,
                 "logical_tasks": plan.tasks,
                 "budget": ASCENDC_TILE_ARENA_BUDGET,
-                "nonoverlap_guard": nonoverlap_guard,
+                "nonoverlap_guard": effective_tile_guard,
             }
 
         used_plan = context.lowering_plans.get("scalar_tiles")

@@ -22,9 +22,18 @@ class ScalarTilePlan:
     body: str
     tasks: str
     scratch_bytes: int
+    guard: str | None = None
 
 
-def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=False):
+def plan_scalar_tiles(
+    context,
+    target,
+    *,
+    storage,
+    budget,
+    inline_elementwise=False,
+    max_dynamic_extent=0,
+):
     if any(
         name.startswith("nt_")
         for name in (*context.variables, *context.outputs, *context.shape_params)
@@ -43,13 +52,25 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
         any(op.opcode == "scf.for" for op in all_ops)
         and sum(op.opcode in ("linalg.dot", "linalg.matmul") for op in all_ops) >= 1
     )
+    shape_param_set = frozenset(context.shape_params)
+
+    def _is_broadcast_store(store_type) -> bool:
+        if store_type is None or not store_type.shape:
+            return False
+        axes = tuple(map(str, store_type.shape))
+        if all(ax.isdecimal() and int(ax) > 0 for ax in axes):
+            return prod(int(ax) for ax in axes) > 1
+        if max_dynamic_extent > 0:
+            return all(
+                (ax.isdecimal() and int(ax) > 0) or ax in shape_param_set
+                for ax in axes
+            ) and any(ax in shape_param_set for ax in axes)
+        return False
+
     reduction_count = sum(op.opcode.startswith("reduce.") for op in all_ops)
     broadcast_reduction = reduction_count >= 1 and any(
         op.opcode == "mem.store"
-        and (store_type := context.value_types.get(op.operands[0])) is not None
-        and store_type.shape
-        and all(str(axis).isdecimal() and int(axis) > 0 for axis in store_type.shape)
-        and prod(int(axis) for axis in store_type.shape) > 1
+        and _is_broadcast_store(context.value_types.get(op.operands[0]))
         for op in operations
     )
     repeated_reductions = reduction_count >= 2 or broadcast_reduction
@@ -180,6 +201,34 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
     slots = []
     active = {}
     declarations = []
+    dynamic_symbols = []
+    extra_equalities = []
+
+    def _parse_axes(axes):
+        if not axes:
+            return 1, "1"
+        if len(axes) > 2:
+            raise ValueError("Nonstatic scalar tile shape.")
+        static_prod = 1
+        dyn_sym = None
+        for ax in axes:
+            if ax.isdecimal() and int(ax) > 0:
+                static_prod *= int(ax)
+            elif max_dynamic_extent > 0 and ax in shape_param_set and dyn_sym is None:
+                dyn_sym = ax
+            else:
+                raise ValueError("Nonstatic scalar tile shape.")
+        if dyn_sym is None:
+            if static_prod > 8192:
+                raise ValueError("Scalar tile exceeds bounded storage.")
+            return static_prod, str(static_prod)
+        cap = static_prod * max_dynamic_extent
+        if cap > 8192:
+            raise ValueError("Scalar tile exceeds bounded storage.")
+        if dyn_sym not in dynamic_symbols:
+            dynamic_symbols.append(dyn_sym)
+        expr = dyn_sym if static_prod == 1 else f"(({static_prod}) * ({dyn_sym}))"
+        return cap, c_integer_expr(expr)
 
     def shape(name):
         type_ = context.value_types[name]
@@ -193,16 +242,12 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
         if not axes:
             return ()
 
-        if len(axes) > 2 or any(not x.isdecimal() or int(x) <= 0 for x in axes):
-            raise ValueError("Nonstatic scalar tile shape.")
-
-        if prod(map(int, axes)) > 8192:
-            raise ValueError("Scalar tile exceeds bounded storage.")
+        _parse_axes(axes)
         return axes
 
     def allocate(name, local):
         axes = shape(name)
-        count = prod(map(int, axes)) if axes else 1
+        count, _count_expr = _parse_axes(axes) if axes else (1, "1")
         witness = common.resolve_value_dtype(name, local)
 
         if witness.dtype is None:
@@ -251,7 +296,7 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
 
     def fill(destination, value, axes, local):
         index = common.fresh_temp(local, "nt_tile_index")
-        count = prod(map(int, axes)) if axes else 1
+        _cap, count_expr = _parse_axes(axes) if axes else (1, "1")
         coordinates = common.coords_from_linear(index, axes, target) if axes else ()
         statements = []
         body = local.child(
@@ -269,7 +314,7 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
         )
         expression = common.emit_element(value, coordinates, body)
         statements.append(f"{destination}[{index}] = {expression};")
-        local.lines.append(target.loop_header(index, "0", str(count), "1"))
+        local.lines.append(target.loop_header(index, "0", count_expr, "1"))
         local.lines.extend("    " + statement for statement in statements)
         local.lines.append("}")
 
@@ -360,6 +405,18 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
             elif op.opcode == "mem.store":
                 value = op.operands[0]
                 axes = shape(value)
+                _cap, count_expr = _parse_axes(axes) if axes else (1, "1")
+                if len(op.operands) >= 2:
+                    out_info = context.tensors.get(op.operands[1])
+                    out_app = tuple(
+                        map(str, ((out_info.attrs or {}) if out_info else {}).get("application_shape", ()))
+                    )
+                    if out_app and len(out_app) == len(axes):
+                        for v_ax, o_ax in zip(axes, out_app):
+                            if v_ax != o_ax:
+                                if max_dynamic_extent <= 0 or o_ax not in shape_param_set:
+                                    raise ValueError("Mismatched scalar tile output shape.")
+                                extra_equalities.append((v_ax, o_ax))
                 index = common.fresh_temp(local, "nt_tile_store")
                 coordinates = common.coords_from_linear(index, axes, target)
                 statements = []
@@ -373,7 +430,7 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
                 )
                 common.emit_operation(op, body)
                 local.lines.append(
-                    target.loop_header(index, "0", str(prod(map(int, axes))), "1")
+                    target.loop_header(index, "0", count_expr, "1")
                 )
                 local.lines.extend("    " + line for line in statements)
                 local.lines.append("}")
@@ -412,5 +469,15 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
     ]
     body = c_integer_expr("\n".join((*prefix, *lines)))
     tasks = c_integer_expr(" * ".join(f"({n})" for n in context.outer_axes) or "1")
+    guard_terms = [
+        f"(({sym}) > 0 && ({sym}) <= {max_dynamic_extent})"
+        for sym in dynamic_symbols
+    ] + [f"(({lhs}) == ({rhs}))" for lhs, rhs in dict.fromkeys(extra_equalities)]
+    dyn_guard = " && ".join(guard_terms) if guard_terms else None
 
-    return ScalarTilePlan(body, tasks, sum(n * w for _, n, _, w in slots))
+    return ScalarTilePlan(
+        body,
+        tasks,
+        sum(n * w for _, n, _, w in slots),
+        guard=dyn_guard,
+    )

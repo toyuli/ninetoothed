@@ -160,11 +160,17 @@ def try_render_ascendc_vector_fast_path(
     ):
         return None
 
-    io_dtypes = {_normalize_dtype(context.tensors[n].dtype) for n in (*nd_inputs, *nd_outputs)}
-    if len(io_dtypes) != 1:
+    in_dtypes = {_normalize_dtype(context.tensors[n].dtype) for n in nd_inputs}
+    out_dtypes_by_name = {n: _normalize_dtype(context.tensors[n].dtype) for n in nd_outputs}
+    float_dtypes = set(in_dtypes) | {
+        dt for dt in out_dtypes_by_name.values() if dt != "bool"
+    }
+    if len(float_dtypes) != 1:
         return None
-    io_dtype = next(iter(io_dtypes))
+    io_dtype = next(iter(float_dtypes))
     if io_dtype not in {"float32", "float16"}:
+        return None
+    if any(dt not in {io_dtype, "bool"} for dt in out_dtypes_by_name.values()):
         return None
 
     layout_facts: dict[str, tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {}
@@ -233,10 +239,19 @@ def try_render_ascendc_vector_fast_path(
                 or len(op.operands) != 2
                 or op.operands[1] not in nd_output_set
                 or op.operands[1] in store_sources
-                or not is_num(op.operands[0])
             ):
                 return None
-            store_sources[op.operands[1]] = op.operands[0]
+            out_target = op.operands[1]
+            src_opnd = op.operands[0]
+            if out_dtypes_by_name[out_target] == "bool":
+                if src_opnd in cmp_producers and src_opnd not in bool_vec_values:
+                    bool_vec_values.add(src_opnd)
+                    planned_steps.append(("cmp_to_bool_f32", src_opnd, cmp_producers[src_opnd]))
+                elif src_opnd not in bool_vec_values and src_opnd not in bool_consts:
+                    return None
+            elif not is_num(src_opnd):
+                return None
+            store_sources[out_target] = src_opnd
             continue
 
         if len(op.results) != 1:
@@ -382,7 +397,18 @@ def try_render_ascendc_vector_fast_path(
                 planned_steps.append(("neg", res, (src,)))
             continue
 
-        if code in {"arith.add", "arith.sub", "arith.mul", "arith.multiply", "arith.div", "arith.truediv"}:
+        if code in {
+            "arith.add",
+            "arith.sub",
+            "arith.mul",
+            "arith.multiply",
+            "arith.div",
+            "arith.truediv",
+            "arith.maximum",
+            "arith.max",
+            "arith.minimum",
+            "arith.min",
+        }:
             if len(op.operands) != 2 or not check_float_res(op):
                 return None
             lhs, rhs = op.operands
@@ -395,13 +421,23 @@ def try_render_ascendc_vector_fast_path(
                 "arith.multiply": "mul",
                 "arith.div": "div",
                 "arith.truediv": "div",
+                "arith.maximum": "max",
+                "arith.max": "max",
+                "arith.minimum": "min",
+                "arith.min": "min",
             }[code]
             if lhs in scalar_exprs and rhs in scalar_exprs:
-                op_c = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[short]
-                s_sym = fresh_sym("nt_vs_b")
-                scalar_decls.append(
-                    f"float {s_sym} = ({scalar_exprs[lhs]}) {op_c} ({scalar_exprs[rhs]});"
-                )
+                if short in {"max", "min"}:
+                    s_sym = fresh_sym("nt_vs_m")
+                    scalar_decls.append(
+                        f"float {s_sym} = {short}({scalar_exprs[lhs]}, {scalar_exprs[rhs]});"
+                    )
+                else:
+                    op_c = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[short]
+                    s_sym = fresh_sym("nt_vs_b")
+                    scalar_decls.append(
+                        f"float {s_sym} = ({scalar_exprs[lhs]}) {op_c} ({scalar_exprs[rhs]});"
+                    )
                 scalar_exprs[res] = s_sym
             else:
                 vec_values.add(res)
@@ -430,7 +466,23 @@ def try_render_ascendc_vector_fast_path(
                 continue
 
             if (
-                fn in {"abs", "sqrt", "rsqrt", "exp", "exp2", "log", "log2", "log10", "sigmoid", "cosh"}
+                fn
+                in {
+                    "abs",
+                    "sqrt",
+                    "rsqrt",
+                    "exp",
+                    "exp2",
+                    "log",
+                    "log2",
+                    "log10",
+                    "sigmoid",
+                    "cosh",
+                    "floor",
+                    "ceil",
+                    "trunc",
+                    "nearbyint",
+                }
                 and len(op.operands) == 1
                 and op.operands[0] in vec_values
             ):
@@ -462,7 +514,7 @@ def try_render_ascendc_vector_fast_path(
             if isinstance(arg, str) and (arg in vec_values or arg in bool_vec_values):
                 ref_counts[arg] += 1
     for out_val in store_sources.values():
-        if out_val in vec_values:
+        if out_val in vec_values or out_val in bool_vec_values:
             ref_counts[out_val] += 1
 
     active_inputs = [n for n in nd_inputs if ref_counts[n] > 0]
@@ -496,6 +548,7 @@ def try_render_ascendc_vector_fast_path(
     scr1 = fresh_sym("nt_vscr1")
     vmask = fresh_sym("nt_vmask")
     vhalf = fresh_sym("nt_vhalf")
+    vu8 = fresh_sym("nt_vu8")
     vcur = fresh_sym("nt_vcur")
     valign = fresh_sym("nt_valign")
     voff = fresh_sym("nt_voff")
@@ -507,8 +560,10 @@ def try_render_ascendc_vector_fast_path(
             slot_syms.append(fresh_sym(f"nt_vf{len(slot_syms)}"))
         return slot_syms[idx]
 
+    has_bool_output = any(dt == "bool" for dt in out_dtypes_by_name.values())
     need_mask = False
-    need_half = io_dtype == "float16"
+    need_half = io_dtype == "float16" or has_bool_output
+    need_u8 = has_bool_output
     body_ops: list[str] = []
 
     def materialize_vec(operand: str, scratch_sym: str) -> str:
@@ -548,6 +603,18 @@ def try_render_ascendc_vector_fast_path(
             fn_c = {"abs": "Abs", "relu": "Relu", "sqrt": "Sqrt", "exp": "Exp", "log": "Ln"}[kind]
             s0 = slot_sym(slot_of[args[0]])
             body_ops.extend((f"{fn_c}({dst}, {s0}, {valign});", "PipeBarrier<PIPE_V>();"))
+            release_use(args[0])
+        elif kind in {"floor", "ceil", "trunc", "nearbyint"}:
+            rm = {
+                "floor": "RoundMode::CAST_FLOOR",
+                "ceil": "RoundMode::CAST_CEIL",
+                "trunc": "RoundMode::CAST_TRUNC",
+                "nearbyint": "RoundMode::CAST_RINT",
+            }[kind]
+            s0 = slot_sym(slot_of[args[0]])
+            body_ops.extend(
+                (f"Cast({dst}, {s0}, {rm}, (uint32_t){valign});", "PipeBarrier<PIPE_V>();")
+            )
             release_use(args[0])
         elif kind == "neg":
             s0 = slot_sym(slot_of[args[0]])
@@ -790,9 +857,14 @@ def try_render_ascendc_vector_fast_path(
         else:
             s_idx = acquire_slot()
             s_sym_out = slot_sym(s_idx)
+            dup_expr = (
+                ("1.0f" if bool_consts[src_val] else "0.0f")
+                if src_val in bool_consts
+                else scalar_exprs[src_val]
+            )
             body_ops.extend(
                 (
-                    f"Duplicate({s_sym_out}, {scalar_exprs[src_val]}, {valign});",
+                    f"Duplicate({s_sym_out}, {dup_expr}, {valign});",
                     "PipeBarrier<PIPE_V>();",
                 )
             )
@@ -810,6 +882,9 @@ def try_render_ascendc_vector_fast_path(
     half_off = ub_cursor
     if need_half:
         ub_cursor += VEC_F16_SLOT_BYTES
+    u8_off = ub_cursor
+    if need_u8:
+        ub_cursor += VEC_MASK_SLOT_BYTES
 
     if ub_cursor > VEC_UB_BUDGET_BYTES:
         return None
@@ -845,6 +920,8 @@ def try_render_ascendc_vector_fast_path(
         ub_decls.append(f"LocalTensor<uint8_t> {vmask}(TPosition::VECCALC, {mask_off}u, {VEC_TILE_ELEMS});")
     if need_half:
         ub_decls.append(f"LocalTensor<half> {vhalf}(TPosition::VECCALC, {half_off}u, {VEC_TILE_ELEMS});")
+    if need_u8:
+        ub_decls.append(f"LocalTensor<uint8_t> {vu8}(TPosition::VECCALC, {u8_off}u, {VEC_TILE_ELEMS});")
 
     elem_bytes = 4 if io_dtype == "float32" else 2
     copy_in_lines: list[str] = [
@@ -879,20 +956,34 @@ def try_render_ascendc_vector_fast_path(
             )
     copy_in_lines.append("PipeBarrier<PIPE_ALL>();")
 
-    copy_out_lines: list[str] = [
-        "PipeBarrier<PIPE_ALL>();",
-        f"DataCopyExtParams nt_vcp_out{{1, (uint32_t)({vcur} * {elem_bytes}), 0, 0, 0}};",
-    ]
+    copy_out_lines: list[str] = ["PipeBarrier<PIPE_ALL>();"]
     for idx_out, out_name in enumerate(nd_outputs):
         out_s_sym, out_off = out_slot_off[out_name]
+        out_dt = out_dtypes_by_name[out_name]
         g_sym = f"nt_vgout_{idx_out}"
         u_sym = f"nt_vuout_{idx_out}"
-        if io_dtype == "float32":
+        cp_sym = f"nt_vcp_out_{idx_out}"
+        if out_dt == "bool":
             copy_out_lines.extend(
                 (
+                    f"Cast({vhalf}, {out_s_sym}, RoundMode::CAST_NONE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_V>();",
+                    f"Cast({vu8}, {vhalf}, RoundMode::CAST_NONE, (uint32_t){valign});",
+                    "PipeBarrier<PIPE_ALL>();",
+                    f"DataCopyExtParams {cp_sym}{{1, (uint32_t)({vcur} * 1), 0, 0, 0}};",
+                    f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({out_name} + {voff}));",
+                    f"DataCopyPad({g_sym}, {vu8}, {cp_sym});",
+                    "PipeBarrier<PIPE_ALL>();",
+                )
+            )
+        elif out_dt == "float32":
+            copy_out_lines.extend(
+                (
+                    f"DataCopyExtParams {cp_sym}{{1, (uint32_t)({vcur} * 4), 0, 0, 0}};",
                     f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({out_name} + {voff}));",
                     f"LocalTensor<uint8_t> {u_sym}(TPosition::VECCALC, {out_off}u, {VEC_F32_SLOT_BYTES});",
-                    f"DataCopyPad({g_sym}, {u_sym}, nt_vcp_out);",
+                    f"DataCopyPad({g_sym}, {u_sym}, {cp_sym});",
+                    "PipeBarrier<PIPE_ALL>();",
                 )
             )
         else:
@@ -900,13 +991,13 @@ def try_render_ascendc_vector_fast_path(
                 (
                     f"Cast({vhalf}, {out_s_sym}, RoundMode::CAST_RINT, (uint32_t){valign});",
                     "PipeBarrier<PIPE_ALL>();",
+                    f"DataCopyExtParams {cp_sym}{{1, (uint32_t)({vcur} * 2), 0, 0, 0}};",
                     f"GlobalTensor<uint8_t> {g_sym}; {g_sym}.SetGlobalBuffer((__gm__ uint8_t*)({out_name} + {voff}));",
                     f"LocalTensor<uint8_t> {u_sym}(TPosition::VECCALC, {half_off}u, {VEC_F16_SLOT_BYTES});",
-                    f"DataCopyPad({g_sym}, {u_sym}, nt_vcp_out);",
+                    f"DataCopyPad({g_sym}, {u_sym}, {cp_sym});",
                     "PipeBarrier<PIPE_ALL>();",
                 )
             )
-    copy_out_lines.append("PipeBarrier<PIPE_ALL>();")
 
     loop_body = "\n".join(
         [
