@@ -1760,9 +1760,3 @@ def test_triton_ck_fast_launcher_promotes_and_respects_hooks(device):
             assert len(hook_calls) == 1
         finally:
             handle._kernel.pre_run_hooks.clear()
-
-
-
-
-
-

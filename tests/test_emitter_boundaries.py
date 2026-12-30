@@ -128,6 +128,3 @@ def test_kronecker_delta_sum_collapses_linear_offset_scan():
     ).primary_source
     assert "for " not in src
     assert "_ksafe_" in src and "tl.where(" in src
-
-
-

@@ -532,4 +532,3 @@ def test_multipass_row_vector_reduction_eliminates_duplicate_global_loads():
     for line in src.splitlines():
         if "_nt_reduction_identity(" in line and "def _nt_reduction_identity" not in line:
             assert "tl.load(" not in line
-
