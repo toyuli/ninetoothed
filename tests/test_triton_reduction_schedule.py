@@ -502,3 +502,34 @@ def test_broadcast_load_pointer_matches_reduction_mask():
     pointer, masked_load = load.split(", mask=", 1)
     assert "0 * (offsets)" in pointer
     assert "offsets" in masked_load.split(", other=", 1)[0]
+
+
+def test_multipass_row_vector_reduction_eliminates_duplicate_global_loads():
+    import ninetoothed.language as ntl
+
+    def arrangement(x, r, out):
+        return x.tile((1, 64)), r.tile((1, 64)), out.tile((1, 64))
+
+    def application(x, r, out):
+        y = x + r
+        mean = ntl.sum(y) / 64.0
+        diff = y - mean
+        var = ntl.sum(diff * diff) / 64.0
+        out = diff * ntl.rsqrt(var + 1e-5)  # noqa: F841
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=(Tensor(2), Tensor(2), Tensor(2)),
+            backend="triton",
+            max_num_configs=1,
+        )
+    )
+    src = compilation.artifact.primary_source
+    assert src.count("tl.load(x +") == 1
+    assert src.count("tl.load(r +") == 1
+    for line in src.splitlines():
+        if "_nt_reduction_identity(" in line and "def _nt_reduction_identity" not in line:
+            assert "tl.load(" not in line
+

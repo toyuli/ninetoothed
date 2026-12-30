@@ -87,6 +87,7 @@ class EmitContext:
     cooperative_reduction_program: bool = False
     scheduled_reductions: frozenset[str] = frozenset()
     reduction_schedule: Mapping[str, Any] | None = None
+    written_tensors: frozenset[str] = frozenset()
     tensor_buffers: Mapping[str, tuple[str, tuple[str, ...]]] = field(
         default_factory=dict
     )
@@ -156,6 +157,7 @@ class EmitContext:
             "cooperative_reduction_program": self.cooperative_reduction_program,
             "scheduled_reductions": self.scheduled_reductions,
             "reduction_schedule": self.reduction_schedule,
+            "written_tensors": self.written_tensors,
             "tensor_buffers": self.tensor_buffers,
             "reduce_element_memo": (
                 self.reduce_element_memo

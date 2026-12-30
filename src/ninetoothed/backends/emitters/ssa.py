@@ -1021,6 +1021,7 @@ def _render_body(
             str(result) for result in (reduction_schedule or {}).get("reductions", ())
         ),
         reduction_schedule=reduction_schedule,
+        written_tensors=frozenset(outputs),
     )
 
     _prepare_scalar_carry_analysis(operations, ctx)
@@ -1417,9 +1418,19 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
         if ctx.vector_program and name in ctx.scheduled_reductions:
             operator = op.opcode[len("reduce.") :]
             operand_axes = _value_axes(op.operands[0], ctx)
-            operand = _emit_element(
-                op.operands[0], _current_coords(operand_axes, ctx), ctx
-            )
+            operand_coords = _current_coords(operand_axes, ctx)
+            raw_operand = op.operands[0]
+            if (
+                ctx.target.vector_value_semantics
+                and not ctx.target.c_style_syntax
+                and not raw_operand.startswith("%")
+                and raw_operand in ctx.tensor_infos
+                and ctx.tensor_infos[raw_operand].ndim > 0
+                and (raw_operand, tuple(operand_coords)) not in ctx.load_element_memo
+            ):
+                operand = _load_tensor_at(raw_operand, operand_coords, ctx)
+            else:
+                operand = _emit_element(raw_operand, operand_coords, ctx)
 
             result_type = ssa.Type(
                 kind="scalar",
@@ -1427,17 +1438,43 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             )
 
             if result_type.dtype is None:
-                identity = ctx.target.reduction_identity(
-                    f"({operand}).dtype", operator, "()"
-                )
+                if (
+                    ctx.target.vector_value_semantics
+                    and not ctx.target.c_style_syntax
+                ):
+                    if operand.isidentifier():
+                        id_dtype = f"{operand}.dtype"
+                    elif (
+                        not raw_operand.startswith("%")
+                        and raw_operand in ctx.tensor_infos
+                        and ctx.tensor_infos[raw_operand].ndim > 0
+                    ):
+                        id_dtype = (
+                            f"tl.full((), 1, {raw_operand}.dtype.element_ty).dtype"
+                        )
+                    else:
+                        source_dt = _resolve_dtype(raw_operand, ctx)
+                        id_dtype = ctx.target.value_dtype(source_dt.sample)
+                    identity = ctx.target.reduction_identity(
+                        id_dtype, operator, "()"
+                    )
+                else:
+                    identity = ctx.target.reduction_identity(
+                        f"({operand}).dtype", operator, "()"
+                    )
             else:
                 identity = _reduction_identity(operator, result_type, ctx.target)
 
             mask = _reduction_input_mask(
-                op.operands[0], _current_coords(operand_axes, ctx), ctx
+                raw_operand, operand_coords, ctx
             )
 
             if mask is not None:
+                if (
+                    ctx.target.vector_value_semantics
+                    and not ctx.target.c_style_syntax
+                ):
+                    mask = _simplify_vector_mask(mask)
                 operand = ctx.target.where(mask, operand, identity)
 
             expr = ctx.target.vector_reduce(operator, operand, 0)
@@ -1978,6 +2015,31 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
                 return tmp_ld
             return loaded_expr
 
+        if (
+            ctx.target.vector_value_semantics
+            and not ctx.target.c_style_syntax
+            and ctx.vector_program
+            and name not in ctx.written_tensors
+            and ctx.temp_counter is not None
+            and ctx.reduction_lane is not None
+            and ctx.reduction_lane in coords
+        ):
+            load_key = (name, tuple(coords))
+            cached_load = ctx.load_element_memo.get(load_key)
+            if cached_load is not None:
+                return cached_load
+            loaded_expr = _load_tensor_at(name, coords, ctx)
+            tmp_ld = _fresh_temp(ctx, f"nt_ld_{name}")
+            ctx.lines.append(
+                ctx.target.local_decl(
+                    ssa.Type(kind="scalar", dtype=None),
+                    tmp_ld,
+                    loaded_expr,
+                )
+            )
+            ctx.load_element_memo[load_key] = tmp_ld
+            return tmp_ld
+
         return _load_tensor_at(name, coords, ctx)
 
     op = ctx.operations.get(name)
@@ -2045,7 +2107,24 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
         return _emit_element(op.operands[0], tuple(reversed(coords)), ctx)
 
     if op.opcode == "tensor.cast":
-        return _cast_value(op, _emit_element(op.operands[0], coords, ctx), ctx)
+        cast_expr = _cast_value(op, _emit_element(op.operands[0], coords, ctx), ctx)
+        if (
+            ctx.target.vector_value_semantics
+            and not ctx.target.c_style_syntax
+            and ctx.vector_program
+            and ctx.temp_counter is not None
+            and name not in ctx.memo
+            and ctx.reduction_lane is not None
+            and ctx.reduction_lane in coords
+            and coords == _current_coords(_value_axes(name, ctx), ctx)
+        ):
+            local = _local_symbol(name, ctx)
+            result_type = ctx.target.arithmetic_result_type(op, ctx)
+            ctx.lines.append(ctx.target.local_decl(result_type, local, cast_expr))
+            ctx.memo[name] = local
+            ctx.scalar_value_coordinates[name] = tuple(coords)
+            return local
+        return cast_expr
 
     if op.opcode == "index.offset":
         return _emit_offset_element(op, coords, ctx)
@@ -2071,14 +2150,50 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
 
         args[0] = _materialize_bool_expr(args[0], ctx) or args[0]
 
-        return ctx.target.check_numeric_result(op, ctx.target.where(*args), ctx)
+        where_expr = ctx.target.check_numeric_result(op, ctx.target.where(*args), ctx)
+        if (
+            ctx.target.vector_value_semantics
+            and not ctx.target.c_style_syntax
+            and ctx.vector_program
+            and ctx.temp_counter is not None
+            and name not in ctx.memo
+            and ctx.reduction_lane is not None
+            and ctx.reduction_lane in coords
+            and coords == _current_coords(_value_axes(name, ctx), ctx)
+        ):
+            local = _local_symbol(name, ctx)
+            result_type = ctx.target.arithmetic_result_type(op, ctx)
+            ctx.lines.append(ctx.target.local_decl(result_type, local, where_expr))
+            ctx.memo[name] = local
+            ctx.scalar_value_coordinates[name] = tuple(coords)
+            return local
+        return where_expr
 
     if op.opcode.startswith(("arith.", "cmp.", "math.", "call.")):
-        name = op.opcode.split(".", 1)[1]
+        op_short = op.opcode.split(".", 1)[1]
 
-        if name in _BINARY or name == "floordiv":
-            return _element_binary(name, op, coords, ctx)
-        return _render_scalar_expr(op, _element_args(op, coords, ctx), ctx)
+        if op_short in _BINARY or op_short == "floordiv":
+            val_expr = _element_binary(op_short, op, coords, ctx)
+        else:
+            val_expr = _render_scalar_expr(op, _element_args(op, coords, ctx), ctx)
+
+        if (
+            ctx.target.vector_value_semantics
+            and not ctx.target.c_style_syntax
+            and ctx.vector_program
+            and ctx.temp_counter is not None
+            and name not in ctx.memo
+            and ctx.reduction_lane is not None
+            and ctx.reduction_lane in coords
+            and coords == _current_coords(_value_axes(name, ctx), ctx)
+        ):
+            local = _local_symbol(name, ctx)
+            result_type = ctx.target.arithmetic_result_type(op, ctx)
+            ctx.lines.append(ctx.target.local_decl(result_type, local, val_expr))
+            ctx.memo[name] = local
+            ctx.scalar_value_coordinates[name] = tuple(coords)
+            return local
+        return val_expr
 
     if op.opcode.startswith("reduce."):
         if ctx.block_program or ctx.vector_program or ctx.cooperative_reduction_program:
@@ -4305,6 +4420,18 @@ def _tensor_value(name: str, ctx: _EmitContext) -> str:
             return f"({name} != 0)"
         return name
 
+    if (
+        ctx.target.vector_value_semantics
+        and not ctx.target.c_style_syntax
+        and ctx.vector_program
+        and ctx.coordinate_exprs
+        and name not in ctx.written_tensors
+        and ctx.reduction_lane is not None
+    ):
+        cur_coords = _current_coords(_value_axes(name, ctx), ctx)
+        if ctx.reduction_lane in cur_coords:
+            return _emit_element(name, cur_coords, ctx)
+
     if ctx.reduce_axis == 1:
         red = ctx.reduce_index or "col"
         axes = _value_axes(name, ctx)
@@ -4854,9 +4981,138 @@ def _combined_mask(
     if not masks:
         return None
 
-    if len(masks) == 1:
-        return masks[0]
-    return " & ".join(f"({mask})" for mask in masks)
+    combined = (
+        masks[0]
+        if len(masks) == 1
+        else " & ".join(f"({mask})" for mask in masks)
+    )
+    if target.vector_value_semantics and not target.c_style_syntax:
+        return _simplify_vector_mask(combined)
+    return combined
+
+
+_INT_CMP_RE = re.compile(
+    r"^\(?\s*(-?\d+)\s*\)?\s*(==|!=|<|<=|>|>=)\s*\(?\s*(-?\d+)\s*\)?$"
+)
+_PID_NONNEG_RE = re.compile(
+    r"^\(?\s*tl\.program_id\(\s*\d+\s*\)\s*\)?\s*>=\s*\(?\s*0\s*\)?$"
+)
+_ARANGE_NONNEG_RE = re.compile(
+    r"^\(?\s*tl\.arange\(\s*0\s*,\s*[A-Za-z_][A-Za-z0-9_]*\s*\)(?:\[[A-Za-z0-9_:, ]+\])?\s*\)?\s*>=\s*\(?\s*0\s*\)?$"
+)
+_ARANGE_UPPER_RE = re.compile(
+    r"^\(?\s*tl\.arange\(\s*0\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)(?:\[[A-Za-z0-9_:, ]+\])?\s*\)?\s*<\s*\(?\s*\1\s*\)?$"
+)
+
+
+def _strip_outer_parens(text: str) -> str:
+    s = text.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        in_str: str | None = None
+        wraps_whole = True
+        for idx, ch in enumerate(s):
+            if in_str is not None:
+                if ch == in_str and (idx == 0 or s[idx - 1] != "\\"):
+                    in_str = None
+                continue
+            if ch in {"'", '"'}:
+                in_str = ch
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
+def _split_top_level_and(expr: str) -> list[str]:
+    s = _strip_outer_parens(expr)
+    parts: list[str] = []
+    depth = 0
+    in_str: str | None = None
+    start = 0
+    n = len(s)
+    idx = 0
+    while idx < n:
+        ch = s[idx]
+        if in_str is not None:
+            if ch == in_str and (idx == 0 or s[idx - 1] != "\\"):
+                in_str = None
+            idx += 1
+            continue
+        if ch in {"'", '"'}:
+            in_str = ch
+            idx += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif (
+            ch == "&"
+            and depth == 0
+            and (idx + 1 >= n or s[idx + 1] != "&")
+            and (idx == 0 or s[idx - 1] != "&")
+        ):
+            parts.append(s[start:idx])
+            start = idx + 1
+        idx += 1
+
+    if not parts:
+        return [s]
+
+    parts.append(s[start:])
+    flattened: list[str] = []
+    for part in parts:
+        flattened.extend(_split_top_level_and(part))
+    return flattened
+
+
+def _is_vector_mask_tautology(clause: str) -> bool:
+    c = _strip_outer_parens(clause)
+    if c == "True":
+        return True
+    m_int = _INT_CMP_RE.fullmatch(c)
+    if m_int is not None:
+        lhs, op_str, rhs = int(m_int.group(1)), m_int.group(2), int(m_int.group(3))
+        table = {
+            "==": lhs == rhs,
+            "!=": lhs != rhs,
+            "<": lhs < rhs,
+            "<=": lhs <= rhs,
+            ">": lhs > rhs,
+            ">=": lhs >= rhs,
+        }
+        return bool(table[op_str])
+    if _PID_NONNEG_RE.fullmatch(c) is not None:
+        return True
+    if _ARANGE_NONNEG_RE.fullmatch(c) is not None:
+        return True
+    if _ARANGE_UPPER_RE.fullmatch(c) is not None:
+        return True
+    return False
+
+
+def _simplify_vector_mask(mask_expr: str) -> str:
+    clauses = _split_top_level_and(mask_expr)
+    unique = list(
+        dict.fromkeys(
+            c for c in (_strip_outer_parens(cl) for cl in clauses)
+            if c and not _is_vector_mask_tautology(c)
+        )
+    )
+    if not unique:
+        return "True"
+    if len(unique) == 1:
+        return unique[0]
+    return " & ".join(f"({c})" for c in unique)
 
 
 def _access_template(info: _TensorInfo | None, level: int) -> Mapping[str, Any] | None:
@@ -4931,6 +5187,8 @@ def _materialize_bool_expr(
         return None
 
     if ctx.target.vector_value_semantics:
+        if not ctx.target.c_style_syntax:
+            return _simplify_vector_mask(expr)
         return expr
 
     if len(expr) < threshold or _valid_symbol(expr):

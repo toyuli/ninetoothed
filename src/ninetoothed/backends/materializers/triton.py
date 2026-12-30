@@ -895,6 +895,8 @@ def _build_fast_triton_preprocessor(
         "_populate": _populate_cache,
         "_slow_non_overlap": _slow_non_overlap,
         "_public_args": public_args,
+        "_m_ft": [None],
+        "_m_ent": [None],
     }
     lines = [
         "def preprocess(args, kwargs):",
@@ -947,11 +949,16 @@ def _build_fast_triton_preprocessor(
 
     tuple_expr = "(" + ", ".join(key_exprs) + ("," if len(key_exprs) == 1 else "") + ")"
     lines.append(f"    ft = {tuple_expr}")
-    lines.append("    entry = _cache.get(ft)")
-    lines.append("    if entry is None:")
-    lines.append("        entry = _populate(ft, args)")
+    lines.append("    if ft == _m_ft[0]:")
+    lines.append("        entry = _m_ent[0]")
+    lines.append("    else:")
+    lines.append("        entry = _cache.get(ft)")
     lines.append("        if entry is None:")
-    lines.append("            return None")
+    lines.append("            entry = _populate(ft, args)")
+    lines.append("            if entry is None:")
+    lines.append("                return None")
+    lines.append("        _m_ft[0] = ft")
+    lines.append("        _m_ent[0] = entry")
 
     if writer_positions and reader_positions:
         lines.append("    cb = entry[2]")
@@ -1138,6 +1145,7 @@ def _single_triton_runtime_launch(
 
     active_identity = None
     active = None
+    active_last_pos_id = None
     last_unprepared_identity = None
     last_unprepared_refs = ()
     last_fast_ids = None
@@ -1160,7 +1168,7 @@ def _single_triton_runtime_launch(
     prepared_calls = {}
 
     def evict(identity, token):
-        nonlocal active, active_identity
+        nonlocal active, active_identity, active_last_pos_id
         cached = prepared_calls.get(identity)
 
         if cached is not None and cached.cache_token is token:
@@ -1169,11 +1177,28 @@ def _single_triton_runtime_launch(
         if active is not None and active.cache_token is token:
             active = None
             active_identity = None
+            active_last_pos_id = None
 
     def activate(identity, prepared):
-        nonlocal active, active_identity
+        nonlocal active, active_identity, active_last_pos_id
         active_identity = identity
         active = prepared
+        if (
+            prepared.guard.two_tensor_state is not None
+            and isinstance(identity, tuple)
+            and len(identity) == 4
+            and identity[2] == 2
+            and identity[3] == 0
+        ):
+            active_last_pos_id = identity[1]
+        elif (
+            isinstance(identity, tuple)
+            and len(identity) >= 2
+            and identity[0] == len(identity) - 1
+        ):
+            active_last_pos_id = identity[-1]
+        else:
+            active_last_pos_id = None
 
     def remember(identity, prepared):
         token = object()
@@ -1206,47 +1231,55 @@ def _single_triton_runtime_launch(
         nonlocal last_fast_ids, last_fast_refs
         active_snapshot = active
         if active_snapshot is not None or prepared_calls:
-            active_identity_snapshot = active_identity
-            call_key = (
-                active_snapshot.guard.call_key(args, kwargs)
-                if active_snapshot is not None
-                and active_snapshot.guard.two_tensor_state is not None
-                else None
-            )
-            identity = (
-                _two_tensor_call_identity(call_key)
-                if call_key is not None
-                else _runtime_call_identity(args, kwargs)
-            )
-
-            if (
+            if not (
                 active_snapshot is not None
-                and identity == active_identity_snapshot
-                and active_snapshot.matches(
+                and not kwargs
+                and args
+                and active_last_pos_id is not None
+                and id(args[-1]) != active_last_pos_id
+                and len(prepared_calls) == 1
+            ):
+                active_identity_snapshot = active_identity
+                call_key = (
+                    active_snapshot.guard.call_key(args, kwargs)
+                    if active_snapshot is not None
+                    and active_snapshot.guard.two_tensor_state is not None
+                    else None
+                )
+                identity = (
+                    _two_tensor_call_identity(call_key)
+                    if call_key is not None
+                    else _runtime_call_identity(args, kwargs)
+                )
+
+                if (
+                    active_snapshot is not None
+                    and identity == active_identity_snapshot
+                    and active_snapshot.matches(
+                        args,
+                        kwargs,
+                        identity_verified=True,
+                        call_key=call_key,
+                    )
+                ):
+                    return active_snapshot.invoker(
+                        active_snapshot,
+                        args,
+                        kwargs,
+                    )
+
+                cached = prepared_calls.pop(identity, None)
+
+                if cached is not None and cached.matches(
                     args,
                     kwargs,
                     identity_verified=True,
                     call_key=call_key,
-                )
-            ):
-                return active_snapshot.invoker(
-                    active_snapshot,
-                    args,
-                    kwargs,
-                )
+                ):
+                    prepared_calls[identity] = cached
+                    activate(identity, cached)
 
-            cached = prepared_calls.pop(identity, None)
-
-            if cached is not None and cached.matches(
-                args,
-                kwargs,
-                identity_verified=True,
-                call_key=call_key,
-            ):
-                prepared_calls[identity] = cached
-                activate(identity, cached)
-
-                return cached.invoker(cached, args, kwargs)
+                    return cached.invoker(cached, args, kwargs)
 
         force_prepare = False
         if (
@@ -1753,9 +1786,12 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
 
             for idx, (p, bound_val) in enumerate(ordered_plan):
                 if isinstance(p, Literal):
-                    lit_name = f"_lit_{idx}"
-                    ns[lit_name] = p.value
-                    call_arg_exprs.append(lit_name)
+                    if p.value is None or type(p.value) in (int, bool):
+                        call_arg_exprs.append(repr(p.value))
+                    else:
+                        lit_name = f"_lit_{idx}"
+                        ns[lit_name] = p.value
+                        call_arg_exprs.append(lit_name)
                 elif isinstance(p, CallRef):
                     src_expr = (
                         f"_args[{p.key!r}]"
@@ -2119,6 +2155,7 @@ def _tuned_runtime_launch(
 
     active_identity = None
     active = None
+    active_last_pos_id = None
     last_unprepared_identity = None
     last_unprepared_refs = ()
     last_fast_ids = None
@@ -2126,6 +2163,12 @@ def _tuned_runtime_launch(
     peek_best_fn = getattr(tuner, "peek_best", None)
     if not callable(peek_best_fn):
         peek_best_fn = None
+    best_func_dict = getattr(tuner, "_best_func", None)
+    use_best_dict = isinstance(best_func_dict, dict) and peek_best_fn is not None
+    try_fast_by_cand = {
+        cand: getattr(cand, "_ninetoothed_try_direct_fast", None)
+        for cand in candidates_by_launch
+    }
     fast_raw = getattr(fast_preprocessor, "_ninetoothed_fast_raw", None)
     fast_ids_fn = getattr(fast_preprocessor, "_ninetoothed_fast_ids", None)
     fast_track_pos = getattr(
@@ -2137,7 +2180,7 @@ def _tuned_runtime_launch(
     prepared_calls = {}
 
     def evict(identity, token):
-        nonlocal active, active_identity
+        nonlocal active, active_identity, active_last_pos_id
         cached = prepared_calls.get(identity)
 
         if cached is not None and cached[2].cache_token is token:
@@ -2146,11 +2189,19 @@ def _tuned_runtime_launch(
         if active is not None and active[2].cache_token is token:
             active = None
             active_identity = None
+            active_last_pos_id = None
 
     def activate(identity, entry):
-        nonlocal active, active_identity
+        nonlocal active, active_identity, active_last_pos_id
         active_identity = identity
         active = entry
+        active_last_pos_id = (
+            identity[-1]
+            if isinstance(identity, tuple)
+            and len(identity) >= 2
+            and identity[0] == len(identity) - 1
+            else None
+        )
         record(entry[1])
 
     def record(selected):
@@ -2187,35 +2238,45 @@ def _tuned_runtime_launch(
         identity = None
 
         if active_snapshot is not None or prepared_calls:
-            active_identity_snapshot = active_identity
-            identity = _runtime_call_identity(args, kwargs)
-
-            if (
+            if not (
                 active_snapshot is not None
-                and identity == active_identity_snapshot
-                and active_snapshot[2].matches(
+                and not kwargs
+                and args
+                and active_last_pos_id is not None
+                and id(args[-1]) != active_last_pos_id
+                and len(prepared_calls) == 1
+            ):
+                active_identity_snapshot = active_identity
+                identity = _runtime_call_identity(args, kwargs)
+
+                if (
+                    active_snapshot is not None
+                    and identity == active_identity_snapshot
+                    and active_snapshot[2].matches(
+                        args,
+                        kwargs,
+                        identity_verified=True,
+                    )
+                ):
+                    return active_snapshot[1]._ninetoothed_invoke_prepared(
+                        active_snapshot[2],
+                        args,
+                        kwargs,
+                    )
+
+                cached = prepared_calls.pop(identity, None)
+
+                if cached is not None and cached[2].matches(
                     args,
                     kwargs,
                     identity_verified=True,
-                )
-            ):
-                return active_snapshot[1]._ninetoothed_invoke_prepared(
-                    active_snapshot[2],
-                    args,
-                    kwargs,
-                )
+                ):
+                    prepared_calls[identity] = cached
+                    activate(identity, cached)
 
-            cached = prepared_calls.pop(identity, None)
-
-            if cached is not None and cached[2].matches(
-                args,
-                kwargs,
-                identity_verified=True,
-            ):
-                prepared_calls[identity] = cached
-                activate(identity, cached)
-
-                return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
+                    return cached[1]._ninetoothed_invoke_prepared(
+                        cached[2], args, kwargs
+                    )
 
         force_prepare = False
         if (
@@ -2226,7 +2287,11 @@ def _tuned_runtime_launch(
             if use_fast_direct:
                 raw_res = fast_raw(args, kwargs)
                 if raw_res is not None:
-                    fast_selected = peek_best_fn(raw_res[0])
+                    fast_selected = (
+                        best_func_dict.get(raw_res[0])
+                        if use_best_dict
+                        else peek_best_fn(raw_res[0])
+                    )
                     if fast_selected is not None:
                         f_ids = fast_ids_fn(args)
                         if f_ids == last_fast_ids and _track_refs_alive(last_fast_refs):
@@ -2234,9 +2299,7 @@ def _tuned_runtime_launch(
                             last_fast_refs = ()
                             force_prepare = True
                         else:
-                            try_fast = getattr(
-                                fast_selected, "_ninetoothed_try_direct_fast", None
-                            )
+                            try_fast = try_fast_by_cand.get(fast_selected)
                             if try_fast is not None:
                                 hit = try_fast(raw_res[2], args)
                             else:
