@@ -1509,7 +1509,13 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
             return False
         run_code = getattr(getattr(kernel, "run", None), "__code__", None)
         co_names = getattr(run_code, "co_names", ())
-        return "device_caches" in co_names and "packed_metadata" in co_names
+        has_v33 = "device_caches" in co_names and "packed_metadata" in co_names
+        has_v31 = (
+            "cache" in co_names
+            and "binder" in co_names
+            and "packed_metadata" in co_names
+        )
+        return has_v33 or has_v31
 
     def _try_compile_ck_launcher(
         grid_val,
@@ -1521,12 +1527,11 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
     ):
         try:
             import torch
-            from triton import knobs
             from triton.runtime.driver import driver
-            from triton.runtime.jit import compute_cache_key
 
             if getattr(kernel, "pre_run_hooks", None) or getattr(kernel, "debug", False):
                 return None
+
             def _hook_has_callbacks(hook):
                 if hook is None:
                     return False
@@ -1535,36 +1540,85 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                     return bool(calls)
                 return bool(hook)
 
-            enter_hook_obj = knobs.runtime.launch_enter_hook
-            exit_hook_obj = knobs.runtime.launch_exit_hook
-            if (
-                knobs.runtime.debug
-                or knobs.compilation.instrumentation_mode
-                or _hook_has_callbacks(enter_hook_obj)
-                or _hook_has_callbacks(exit_hook_obj)
-            ):
-                return None
+            run_code = getattr(getattr(kernel, "run", None), "__code__", None)
+            co_names = getattr(run_code, "co_names", ())
+            is_v33 = "device_caches" in co_names and "packed_metadata" in co_names
 
             dev = driver.active.get_current_device()
-            cache_entry = kernel.device_caches.get(dev)
-            if not cache_entry or len(cache_entry) != 5:
-                return None
-            kernel_cache, kernel_key_cache, _target, _backend, binder = cache_entry
-
             sample_resolved_args = tuple(
                 v.resolve((), sample_args, sample_kwargs) for v in planned_args
             )
             sample_resolved_kwargs = {
                 k: v.resolve((), sample_args, sample_kwargs) for k, v in planned_kwargs
             }
-            binder_kwargs = dict(sample_resolved_kwargs)
-            binder_kwargs["debug"] = False
-            binder_kwargs["instrumentation_mode"] = ""
-            bound_args, specialization, options = binder(
-                *sample_resolved_args, **binder_kwargs
-            )
-            ck_key = compute_cache_key(kernel_key_cache, specialization, options)
-            ck = kernel_cache.get(ck_key)
+
+            knobs = None
+            ck_cls = None
+            non_constexpr_indices = None
+
+            if is_v33:
+                from triton import knobs as _triton_knobs
+                from triton.runtime.jit import compute_cache_key
+
+                knobs = _triton_knobs
+                enter_hook_obj = knobs.runtime.launch_enter_hook
+                exit_hook_obj = knobs.runtime.launch_exit_hook
+                if (
+                    knobs.runtime.debug
+                    or knobs.compilation.instrumentation_mode
+                    or _hook_has_callbacks(enter_hook_obj)
+                    or _hook_has_callbacks(exit_hook_obj)
+                ):
+                    return None
+
+                cache_entry = kernel.device_caches.get(dev)
+                if not cache_entry or len(cache_entry) != 5:
+                    return None
+                kernel_cache, kernel_key_cache, _target, _backend, binder = cache_entry
+
+                binder_kwargs = dict(sample_resolved_kwargs)
+                binder_kwargs["debug"] = False
+                binder_kwargs["instrumentation_mode"] = ""
+                bound_args, specialization, options = binder(
+                    *sample_resolved_args, **binder_kwargs
+                )
+                ck_key = compute_cache_key(kernel_key_cache, specialization, options)
+                ck = kernel_cache.get(ck_key)
+                expected_nc_vals = None
+            else:
+                ck_cls = getattr(kernel, "CompiledKernel", None)
+                if ck_cls is None:
+                    from triton.compiler import CompiledKernel as ck_cls
+                enter_hook_obj = getattr(ck_cls, "launch_enter_hook", None)
+                exit_hook_obj = getattr(ck_cls, "launch_exit_hook", None)
+                if _hook_has_callbacks(enter_hook_obj) or _hook_has_callbacks(
+                    exit_hook_obj
+                ):
+                    return None
+
+                dev_cache = getattr(kernel, "cache", {}).get(dev)
+                binder = getattr(kernel, "binder", None)
+                if not dev_cache or binder is None:
+                    return None
+
+                binder_kwargs = dict(sample_resolved_kwargs)
+                binder_kwargs["debug"] = getattr(kernel, "debug", None)
+                bound_res = binder(*sample_resolved_args, **binder_kwargs)
+                if not isinstance(bound_res, tuple) or len(bound_res) != 5:
+                    return None
+                (
+                    bound_args,
+                    sig_and_spec,
+                    constexpr_vals,
+                    expected_nc_vals,
+                    excess_kwargs,
+                ) = bound_res
+                ck_key = "".join(sig_and_spec) + str((constexpr_vals, excess_kwargs))
+                ck = dev_cache.get(ck_key)
+                non_constexpr_indices = tuple(
+                    int(idx) for idx in getattr(kernel, "non_constexpr_indices", ())
+                )
+
             if ck is None or hasattr(ck, "result"):
                 return None
 
@@ -1574,7 +1628,9 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
             if ck_run is None or ck_func is None or ck_packed is None:
                 return None
 
-            sig_names = tuple(getattr(kernel, "arg_names", None) or kernel.signature.parameters.keys())
+            sig_names = tuple(
+                getattr(kernel, "arg_names", None) or kernel.signature.parameters.keys()
+            )
             if (
                 tuple(bound_args.keys()) != sig_names
                 or len(planned_args) > len(sig_names)
@@ -1601,15 +1657,37 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                     return None
                 ordered_plan.append((p, bound_val))
 
+            if not is_v33:
+                if len(non_constexpr_indices) != len(expected_nc_vals):
+                    return None
+                for nc_pos, nc_idx in enumerate(non_constexpr_indices):
+                    if not (0 <= nc_idx < len(ordered_plan)):
+                        return None
+                    plan_bval = ordered_plan[nc_idx][1]
+                    exp_bval = expected_nc_vals[nc_pos]
+                    if isinstance(exp_bval, torch.Tensor):
+                        if plan_bval is not exp_bval:
+                            return None
+                    elif type(plan_bval) is not type(exp_bval) or plan_bval != exp_bval:
+                        return None
+
             grid_0 = int(grid_val[0])
             grid_1 = int(grid_val[1]) if len(grid_val) > 1 else 1
             grid_2 = int(grid_val[2]) if len(grid_val) > 2 else 1
 
+            launch_meta_fn = getattr(ck, "launch_metadata", None)
+            if callable(launch_meta_fn):
+                sample_stream = driver.active.get_current_stream(dev)
+                meta_args = (
+                    tuple(bound_args.values()) if is_v33 else tuple(expected_nc_vals)
+                )
+                if launch_meta_fn(grid_val, sample_stream, *meta_args) is not None:
+                    return None
+
             ns = {
                 "_get_dev": driver.active.get_current_device,
                 "_get_stream": driver.active.get_current_stream,
-                "_knobs_rt": knobs.runtime,
-                "_knobs_comp": knobs.compilation,
+                "_kernel": kernel,
                 "_ck_run": ck_run,
                 "_ck_func": ck_func,
                 "_ck_packed": ck_packed,
@@ -1620,31 +1698,45 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                 "_orig_enter_hook": enter_hook_obj,
                 "_orig_exit_hook": exit_hook_obj,
             }
-            outer_conds = ["dev == _exp_dev"]
+            outer_conds = [
+                "dev == _exp_dev",
+                "not _kernel.debug",
+                "not _kernel.pre_run_hooks",
+            ]
+            if is_v33:
+                ns["_knobs_rt"] = knobs.runtime
+                ns["_knobs_comp"] = knobs.compilation
+                hook_owner = "_knobs_rt"
+            else:
+                ns["_ck_cls"] = ck_cls
+                hook_owner = "_ck_cls"
+
             enter_calls = getattr(enter_hook_obj, "calls", None)
             if isinstance(enter_calls, list):
                 ns["_enter_calls"] = enter_calls
                 outer_conds.append(
-                    "_knobs_rt.launch_enter_hook is _orig_enter_hook and not _enter_calls"
+                    f"{hook_owner}.launch_enter_hook is _orig_enter_hook and not _enter_calls"
                 )
             else:
-                outer_conds.append("_knobs_rt.launch_enter_hook is None")
+                outer_conds.append(f"{hook_owner}.launch_enter_hook is None")
 
             exit_calls = getattr(exit_hook_obj, "calls", None)
             if isinstance(exit_calls, list):
                 ns["_exit_calls"] = exit_calls
                 outer_conds.append(
-                    "_knobs_rt.launch_exit_hook is _orig_exit_hook and not _exit_calls"
+                    f"{hook_owner}.launch_exit_hook is _orig_exit_hook and not _exit_calls"
                 )
             else:
-                outer_conds.append("_knobs_rt.launch_exit_hook is None")
+                outer_conds.append(f"{hook_owner}.launch_exit_hook is None")
 
-            outer_conds.extend(
-                (
-                    "not _knobs_rt.debug",
-                    "not _knobs_comp.instrumentation_mode",
+            if is_v33:
+                outer_conds.extend(
+                    (
+                        "not _knobs_rt.debug",
+                        "not _knobs_comp.instrumentation_mode",
+                    )
                 )
-            )
+
             used_globals = getattr(kernel, "used_global_vals", None) or {}
             for g_idx, ((g_name, _), (g_val, g_dict)) in enumerate(
                 used_globals.items()
@@ -1697,6 +1789,8 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                                     f"(p_{idx} & 15) != 0",
                                 )
                             )
+                    elif bound_val is None:
+                        arg_guards.append(f"{loc_name} is None")
                     elif type(bound_val) in (int, bool, float, str):
                         if type(bound_val) is float and bound_val != bound_val:
                             return None
@@ -1715,6 +1809,15 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                 else:
                     return None
 
+            run_arg_exprs = (
+                call_arg_exprs
+                if is_v33
+                else [call_arg_exprs[idx] for idx in non_constexpr_indices]
+            )
+            extra_run_args = (
+                (", " + ", ".join(run_arg_exprs)) if run_arg_exprs else ""
+            )
+
             lines = [
                 "def fast_ck_invoke(_args, _kwargs):",
                 "    dev = _get_dev()",
@@ -1724,12 +1827,12 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
             if arg_guards:
                 lines.append(f"        if {' and '.join(arg_guards)}:")
                 lines.append(
-                    f"            _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None, {', '.join(call_arg_exprs)})"
+                    f"            _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None{extra_run_args})"
                 )
                 lines.append("            return")
             else:
                 lines.append(
-                    f"        _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None, {', '.join(call_arg_exprs)})"
+                    f"        _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None{extra_run_args})"
                 )
                 lines.append("        return")
             lines.append("    _fallback(_args, _kwargs)")

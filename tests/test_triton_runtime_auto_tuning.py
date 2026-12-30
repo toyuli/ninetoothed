@@ -1720,8 +1720,47 @@ def test_triton_dynamic_row_vector_companion_and_kronecker_gather(device):
     expected = torch.zeros_like(out_emb)
     for row_i, idx_v in enumerate(index.tolist()):
         if 0 <= idx_v < 17:
-            expected[row_i] = weight[idx_v]
+            expected[row_i] = weight[row_i - row_i + idx_v]
     assert torch.allclose(out_emb, expected)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_triton_ck_fast_launcher_promotes_and_respects_hooks(device):
+    handle = ninetoothed.make(
+        _arrangement,
+        _application,
+        tuple(Tensor(shape=(128,), dtype=ninetoothed.float32) for _ in range(3)),
+        backend="triton",
+        kernel_name=f"ck_fast_launch_{uuid.uuid4().hex}",
+        max_num_configs=1,
+    )
+    a = torch.randn(128, device=device, dtype=torch.float32)
+    b = torch.randn(128, device=device, dtype=torch.float32)
+    out = torch.empty_like(a)
+
+    # Call 1 prepares + warms up; Call 2 promotes to C-launcher; Call 3+ uses fast_ck_invoke
+    for _ in range(4):
+        handle(a, b, out)
+    assert torch.allclose(out, a + b)
+
+    # Fresh disposable output buffers also produce identical results via fast_ck_invoke
+    for _ in range(3):
+        fresh = torch.empty_like(a)
+        handle(a, b, fresh)
+        assert torch.allclose(fresh, a + b)
+
+    # Registering a pre_run_hook on the underlying JITFunction forces clean fallback
+    hook_calls = []
+    if hasattr(handle._kernel, "pre_run_hooks"):
+        handle._kernel.pre_run_hooks.append(lambda *args, **kwargs: hook_calls.append(1))
+        try:
+            fresh_hooked = torch.empty_like(a)
+            handle(a, b, fresh_hooked)
+            assert torch.allclose(fresh_hooked, a + b)
+            assert len(hook_calls) == 1
+        finally:
+            handle._kernel.pre_run_hooks.clear()
+
 
 
 

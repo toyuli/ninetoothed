@@ -646,6 +646,8 @@ class TritonTarget(EmitterTarget):
                 and context.axes[0] in context.shape_params
             ):
                 block = f"max({block_size}, triton.next_power_of_2({context.axes[0]}))"
+            elif "triton_block_size" not in target_metadata:
+                block = "512"
             else:
                 block = str(block_size)
             offsets = f"{program_id} * BLOCK + tl.arange(0, BLOCK)"
