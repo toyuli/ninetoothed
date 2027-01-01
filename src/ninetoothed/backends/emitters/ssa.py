@@ -67,6 +67,8 @@ from ninetoothed.backends.emitters.expressions import (
     stride_dim as _stride_dim,
 )
 from ninetoothed.backends.emitters.expressions import (
+    simplify_python_index_expr as _simplify_python_index_expr,
+    simplify_python_mask_expr as _simplify_python_mask_expr,
     symbols_in_text as _symbols_in_text,
 )
 from ninetoothed.backends.emitters.expressions import (
@@ -5101,6 +5103,9 @@ def _is_vector_mask_tautology(clause: str) -> bool:
 
 
 def _simplify_vector_mask(mask_expr: str) -> str:
+    simplified = _simplify_python_mask_expr(mask_expr)
+    if simplified is not None:
+        return simplified
     clauses = _split_top_level_and(mask_expr)
     unique = list(
         dict.fromkeys(
@@ -5152,6 +5157,8 @@ def _coords_from_linear(
 
 def _target_index_expr(target: _Target, expr: str) -> str:
     rewritten = _rewrite_index_math(expr, c_style=target.c_style_syntax)
+    if not target.c_style_syntax and ("//" in rewritten or "%" in rewritten):
+        rewritten = _simplify_python_index_expr(rewritten)
 
     return rewritten
 

@@ -1760,3 +1760,260 @@ def test_triton_ck_fast_launcher_promotes_and_respects_hooks(device):
             assert len(hook_calls) == 1
         finally:
             handle._kernel.pre_run_hooks.clear()
+
+
+def test_triton_v36_hookchain_and_monomorphic_launcher_promotion(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.setattr(auto_tuner, "_AUTO_TUNING_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(
+        triton_materializer, "runtime_device_types", lambda _comp: ("cpu",)
+    )
+
+    ck_runs = []
+    fallback_runs = []
+
+    class FakeHookChain:
+        def __init__(self):
+            self.calls = []
+
+        def __bool__(self):
+            return bool(self.calls)
+
+    enter_chain = FakeHookChain()
+    exit_chain = FakeHookChain()
+
+    class FakeCompiledKernel:
+        function = "ck_func_handle"
+        packed_metadata = ("packed_meta",)
+
+        @staticmethod
+        def launch_metadata(grid, stream, *args):
+            # Simulates Triton 3.5/3.6 returning LazyDict when HookChain is non-None
+            return {"grid": grid, "stream": stream, "n_args": len(args)}
+
+        @staticmethod
+        def run(g0, g1, g2, stream, func, packed, meta, enter_h, exit_h, *args):
+            ck_runs.append((g0, g1, g2, stream, args))
+
+    fake_ck = FakeCompiledKernel()
+
+    class FakeJITFunction:
+        def __init__(self):
+            self.pre_run_hooks = []
+            self.debug = False
+            self.arg_names = ("value", "output", "size")
+            self.used_global_vals = {}
+            self.device_caches = {
+                0: (
+                    {"ck_key_0": fake_ck},
+                    "kkey",
+                    "target",
+                    "backend",
+                    lambda *a, **kw: (
+                        {"value": a[0], "output": a[1], "size": a[2]},
+                        "spec",
+                        "opts",
+                    ),
+                )
+            }
+
+        def run(self, *args, **kwargs):
+            # Reference device_caches & packed_metadata in co_names like Triton 3.3-3.6
+            _ = (self.device_caches, FakeCompiledKernel.packed_metadata)
+            fallback_runs.append((args, kwargs))
+
+        def __getitem__(self, grid):
+            def bound(*args, **kwargs):
+                for h in enter_chain.calls:
+                    h({"grid": grid})
+                for h in self.pre_run_hooks:
+                    h(*args, **kwargs)
+                self.run(*args, grid=grid, **kwargs)
+
+            return bound
+
+    fake_triton = types.ModuleType("triton")
+    fake_rt = types.ModuleType("triton.runtime")
+    fake_jit = types.ModuleType("triton.runtime.jit")
+    fake_drv = types.ModuleType("triton.runtime.driver")
+    fake_jit.JITFunction = FakeJITFunction
+    fake_jit.compute_cache_key = lambda _kc, _sp, _op: "ck_key_0"
+    fake_drv.driver = SimpleNamespace(
+        active=SimpleNamespace(
+            get_current_device=lambda: 0,
+            get_current_stream=lambda dev: f"stream_{dev}",
+        )
+    )
+    fake_knobs = SimpleNamespace(
+        runtime=SimpleNamespace(
+            debug=False,
+            launch_enter_hook=enter_chain,
+            launch_exit_hook=exit_chain,
+        ),
+        compilation=SimpleNamespace(instrumentation_mode=""),
+    )
+    fake_triton.knobs = fake_knobs
+    fake_triton.runtime = fake_rt
+    fake_rt.jit = fake_jit
+    fake_rt.driver = fake_drv
+
+    monkeypatch.setitem(sys.modules, "triton", fake_triton)
+    monkeypatch.setitem(sys.modules, "triton.runtime", fake_rt)
+    monkeypatch.setitem(sys.modules, "triton.runtime.jit", fake_jit)
+    monkeypatch.setitem(sys.modules, "triton.runtime.driver", fake_drv)
+
+    kernel = FakeJITFunction()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated_launch(
+        value,
+        output,
+        size,
+        _ninetoothed_num_warps=4,
+        _ninetoothed_num_stages=1,
+    ):
+        _prepared_test_kernel[(size,)](
+            value,
+            output,
+            size,
+            num_warps=_ninetoothed_num_warps,
+            num_stages=_ninetoothed_num_stages,
+        )
+        return output
+
+    abi = LaunchABI(
+        public_args=("value", "output"),
+        kernel_args=(
+            LaunchBinding(name="value", kind="tensor", source="value", access="read"),
+            LaunchBinding(
+                name="output", kind="tensor", source="output", access="write"
+            ),
+            LaunchBinding(name="size", kind="shape", source="value", dim=0),
+        ),
+        outputs=("output",),
+    )
+    specs = tuple(
+        SimpleNamespace(
+            name=name,
+            ndim=1,
+            dtype="float32",
+            attrs={"source_ndim": 1, "source_dtype": "float32", "source_shape": ("n",)},
+        )
+        for name in ("value", "output")
+    )
+    compilation = SimpleNamespace(
+        launch_abi=abi,
+        kernel=SimpleNamespace(tensors=specs),
+    )
+    candidates = (
+        {"id": "w4", "num_warps": 4, "num_stages": 1, "meta_parameters": {}},
+        {"id": "w8", "num_warps": 8, "num_stages": 1, "meta_parameters": {}},
+    )
+    cand_launches = tuple(
+        triton_materializer._candidate_launch(
+            compilation, generated_launch, kernel, cand, None
+        )
+        for cand in candidates
+    )
+
+    class TestTritonTuner(auto_tuner.AutoTuner):
+        @staticmethod
+        def _make_arg_key(args, kwargs):
+            return triton_materializer._triton_specialization_key(
+                compilation, args, kwargs
+            )
+
+    tuner = TestTritonTuner(
+        cand_launches,
+        ("w4", "w8"),
+        benchmark=lambda fn, a, kw: 2.0 if fn is cand_launches[0] else 1.0,
+        cache_namespace="v36_mono_test",
+    )
+    winner = cand_launches[1]
+    prepare_count = 0
+    orig_prepare = winner._ninetoothed_prepare
+
+    def counted_prepare(*a, **kw):
+        nonlocal prepare_count
+        prepare_count += 1
+        return orig_prepare(*a, **kw)
+
+    winner._ninetoothed_prepare = counted_prepare
+
+    handle = SimpleNamespace(_selected_tuning_candidate=None)
+    fast_pre = triton_materializer._build_fast_triton_preprocessor(
+        compilation, check_alias=True, need_public_dict=False
+    )
+    launch = triton_materializer._tuned_runtime_launch(
+        tuner,
+        dict(zip(cand_launches, candidates)),
+        handle,
+        compilation,
+        fast_preprocessor=fast_pre,
+        fast_direct_safe=True,
+    )
+
+    # Align buffers to 16 bytes so C-launcher pointer alignment passes on CPU
+    def _aligned_1d(n):
+        raw = torch.zeros(n + 8, dtype=torch.float32)
+        off = ((16 - (raw.data_ptr() & 15)) & 15) // 4
+        return raw[off : off + n]
+
+    x = _aligned_1d(32)
+    out0 = _aligned_1d(32)
+    assert launch(x, out0) is out0
+    assert prepare_count == 1
+    del out0
+    gc.collect()
+
+    ck_runs.clear()
+    fallback_runs.clear()
+
+    # Disposable calls promote to fast_ck_invoke + mono_fast even with HookChain + non-None launch_metadata
+    for _ in range(4):
+        fresh = _aligned_1d(32)
+        assert launch(x, fresh) is fresh
+        del fresh
+    gc.collect()
+    assert prepare_count == 1
+    assert len(fallback_runs) == 1
+    assert len(ck_runs) == 3
+    assert launch._ninetoothed_mono_box[0] is not None
+
+    # Persistent output buffer promotes to prepared_calls on its 2nd hit
+    p_out = _aligned_1d(32)
+    assert launch(x, p_out) is p_out
+    assert prepare_count == 1
+    assert launch(x, p_out) is p_out
+    assert prepare_count == 2
+    assert launch(x, p_out) is p_out
+    assert prepare_count == 2
+
+    # Alternating a second shape B and back to A reuses cached monomorphic launchers without thrashing
+    x_b = _aligned_1d(64)
+    for _ in range(3):
+        fb = _aligned_1d(64)
+        fa = _aligned_1d(32)
+        assert launch(x_b, fb) is fb
+        assert launch(x, fa) is fa
+        del fb, fa
+
+    # Appending a callback to HookChain.calls forces fallback to JITFunction
+    hook_hits = []
+    cb = lambda meta: hook_hits.append(meta["grid"])  # noqa: E731
+    enter_chain.calls.append(cb)
+    try:
+        fh = _aligned_1d(32)
+        assert launch(x, fh) is fh
+        assert hook_hits == [(32,)]
+    finally:
+        enter_chain.calls.remove(cb)
+
+    # Overlapping views bypass mono_fast and route to alias-safe candidate 0
+    shared = _aligned_1d(36)
+    fallback_runs.clear()
+    assert launch(shared[:32], shared[4:36]) is not None
+    assert fallback_runs
+    assert handle._selected_tuning_candidate == candidates[0]

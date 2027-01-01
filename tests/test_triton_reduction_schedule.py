@@ -532,3 +532,50 @@ def test_multipass_row_vector_reduction_eliminates_duplicate_global_loads():
     for line in src.splitlines():
         if "_nt_reduction_identity(" in line and "def _nt_reduction_identity" not in line:
             assert "tl.load(" not in line
+
+
+def test_multirow_tiled_row_vector_simplifies_divmod_and_prunes_padding_meta():
+    import ninetoothed.language as ntl
+    from ninetoothed import block_size
+
+    def arrangement_1d_outer(x, out):
+        blk = block_size(lower_bound=32, upper_bound=256)
+        x_arr = x.tile((blk, -1))
+        out_arr = out.tile((blk,))
+        return x_arr, out_arr
+
+    def application(x, out):
+        out = ntl.sum(x, axis=-1) / x.shape[-1]  # noqa: F841
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement_1d_outer,
+            application=application,
+            tensors=(Tensor(shape=(128, 4)), Tensor(shape=(128,))),
+            backend="triton",
+        )
+    )
+    cands = compilation.launch_plan.tuning_candidates
+    assert len(cands) == 1
+    assert next(iter(cands[0]["meta_parameters"].values())) == 32
+    src = compilation.artifact.primary_source
+    kernel_body = src.split("def launch_", 1)[0]
+    assert "BLOCK_SIZE" not in kernel_body.rsplit("):", 1)[1]
+
+    # 2D outer tile grid keeps all block-height tuning candidates
+    def arrangement_2d_outer(x, out):
+        blk = block_size(lower_bound=32, upper_bound=128)
+        x_arr = x.tile((blk, 4))
+        out_arr = out.tile((blk, 1))
+        out_arr.dtype = out_arr.dtype.squeeze(1)
+        return x_arr, out_arr
+
+    comp_2d = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement_2d_outer,
+            application=application,
+            tensors=(Tensor(2), Tensor(2)),
+            backend="triton",
+        )
+    )
+    assert len(comp_2d.launch_plan.tuning_candidates) == 3

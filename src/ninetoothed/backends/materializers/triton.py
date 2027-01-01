@@ -251,6 +251,12 @@ def _materialize(compilation, *, _allow_row_companion: bool = True):
 
 
 _DYNAMIC_ROW_VECTOR_MAX_EXTENT = 65536
+_DIRECT_PLAN_CACHE_SIZE = 8
+_DIRECT_PLAN_MISS = object()
+_FORCE_PREPARE_SENTINEL = object()
+_FAST_LITERAL_SCALAR_TYPES = frozenset(
+    {bool, int, float, complex, str, bytes, type(None)}
+)
 
 
 def _alias_frontend_extent_symbols(module, alias_map):
@@ -556,11 +562,17 @@ def _maybe_attach_dynamic_row_vector_fast_path(compilation, fallback_handle) -> 
         fallback_launch = fallback_handle._launch
         n_public = len(public_args)
         aligned_positions_tuple = tuple(aligned_positions)
+        vec_mono_box = getattr(vec_launch, "_ninetoothed_mono_box", None)
+        vec_force_box = getattr(vec_launch, "_ninetoothed_force_prepare_box", None)
 
         ns = {
             "_Tensor": torch_tensor_type,
             "_vec_launch": vec_launch,
             "_fallback_launch": fallback_launch,
+            "_vec_mono_box": vec_mono_box,
+            "_vec_force_box": vec_force_box,
+            "_MISS": _DIRECT_PLAN_MISS,
+            "_FORCE_PREPARE": _FORCE_PREPARE_SENTINEL,
         }
         guard_conds = [
             f"type(args[{ref_pos}]) is _Tensor",
@@ -571,12 +583,29 @@ def _maybe_attach_dynamic_row_vector_fast_path(compilation, fallback_handle) -> 
             guard_conds.append(f"type(args[{p}]) is _Tensor")
             guard_conds.append(f"args[{p}].shape == sh_ref")
 
-        src = (
-            "def dual_launch(*args, **kwargs):\n"
-            f"    if not kwargs and len(args) == {n_public} and ({' and '.join(guard_conds)}):\n"
-            "        return _vec_launch(*args)\n"
-            "    return _fallback_launch(*args, **kwargs)\n"
-        )
+        if vec_mono_box is not None and vec_force_box is not None:
+            src = (
+                "def dual_launch(*args, **kwargs):\n"
+                "    if not kwargs:\n"
+                "        mf = _vec_mono_box[0]\n"
+                "        if mf is not None:\n"
+                "            hit = mf(args)\n"
+                "            if hit is not _MISS:\n"
+                "                if hit is not _FORCE_PREPARE:\n"
+                "                    return hit\n"
+                "                _vec_force_box[0] = True\n"
+                "                return _vec_launch(*args)\n"
+                f"        if len(args) == {n_public} and ({' and '.join(guard_conds)}):\n"
+                "            return _vec_launch(*args)\n"
+                "    return _fallback_launch(*args, **kwargs)\n"
+            )
+        else:
+            src = (
+                "def dual_launch(*args, **kwargs):\n"
+                f"    if not kwargs and len(args) == {n_public} and ({' and '.join(guard_conds)}):\n"
+                "        return _vec_launch(*args)\n"
+                "    return _fallback_launch(*args, **kwargs)\n"
+            )
         exec(compile(src, "<ninetoothed-triton-rowvec-dual>", "exec"), ns)
         dual_launch = ns["dual_launch"]
         if hasattr(fallback_launch, "_ninetoothed_prepare"):
@@ -589,13 +618,6 @@ def _maybe_attach_dynamic_row_vector_fast_path(compilation, fallback_handle) -> 
         fallback_handle._launch = dual_launch
     except Exception:  # noqa: BLE001
         return
-
-
-_DIRECT_PLAN_CACHE_SIZE = 8
-_DIRECT_PLAN_MISS = object()
-_FAST_LITERAL_SCALAR_TYPES = frozenset(
-    {bool, int, float, complex, str, bytes, type(None)}
-)
 
 
 def _has_nan_runtime_scalar(args, kwargs):
@@ -977,9 +999,11 @@ def _build_fast_triton_preprocessor(
         lines.append("        return None")
 
     if need_public_dict:
-        lines.append("    return entry[0], dict(zip(_public_args, args)), entry[1]")
+        lines.append(
+            "    return entry[0], dict(zip(_public_args, args)), entry[1], entry[2]"
+        )
     else:
-        lines.append("    return entry[0], None, entry[1]")
+        lines.append("    return entry[0], None, entry[1], entry[2]")
 
     id_exprs = [f"id(args[{idx}])" for idx, _, _, _ in tensor_rules]
     for idx in scalar_positions:
@@ -1002,6 +1026,18 @@ def _build_fast_triton_preprocessor(
     if not track_positions and tensor_rules:
         track_positions = (tensor_rules[-1][0],)
 
+    mono_eligible = not any(
+        binding.kind in {"scalar", "constexpr"}
+        and pos_by_name.get(binding.source) in tensor_pos_set
+        for binding in abi.kernel_args
+    )
+    has_outputs = bool(abi.outputs)
+    first_output_pos = (
+        public_args.index(abi.outputs[0])
+        if has_outputs and abi.outputs[0] in public_args
+        else None
+    )
+
     def preprocess(args, kwargs):
         res = raw_preprocess(args, kwargs)
         if res is None:
@@ -1011,6 +1047,25 @@ def _build_fast_triton_preprocessor(
     preprocess._ninetoothed_fast_raw = raw_preprocess
     preprocess._ninetoothed_fast_ids = fast_ids_fn
     preprocess._ninetoothed_track_positions = track_positions
+    preprocess._ninetoothed_fast_spec = (
+        {
+            "n_public": n_public,
+            "tensor_rules": tensor_rules,
+            "scalar_positions": scalar_positions,
+            "writer_positions": writer_positions,
+            "reader_positions": reader_positions,
+            "span_positions": span_positions,
+            "span_pos_index": span_pos_index,
+            "slow_non_overlap": _slow_non_overlap,
+            "track_positions": track_positions,
+            "has_outputs": has_outputs,
+            "first_output_pos": first_output_pos,
+        }
+        if mono_eligible
+        and n_public > 0
+        and (not has_outputs or first_output_pos is not None)
+        else None
+    )
     return preprocess
 
 
@@ -1103,12 +1158,443 @@ def _attach_direct_dispatch(wrapped, abi, meta_values, validate_bindings):
             return args[first_output_pos]
         return _first_output_from_call(abi, args, _EMPTY_KWARGS)
 
+    def get_direct_call(plan_key):
+        entry = direct_plans.get(plan_key)
+        return None if entry is None else entry[1].call
+
     wrapped._ninetoothed_has_direct = lambda: bool(direct_plans)
     wrapped._ninetoothed_record_direct = record_direct
     wrapped._ninetoothed_try_direct = try_direct
     wrapped._ninetoothed_try_direct_fast = try_direct_fast
+    wrapped._ninetoothed_get_direct_call = get_direct_call
 
     return wrapped
+
+
+def _is_strict_contiguous_layout(shape: tuple, stride: tuple) -> bool:
+    if len(shape) != len(stride):
+        return False
+    if not shape:
+        return True
+    expected = 1
+    for size, st in zip(reversed(shape), reversed(stride)):
+        if size <= 1 or st != expected:
+            return False
+        expected *= size
+    return True
+
+
+def _compile_monomorphic_ck_launcher(
+    fast_spec,
+    ck_spec,
+    contig_bytes,
+    sample_args,
+    guard_id_box,
+    *,
+    selected_candidate=None,
+    handle=None,
+):
+    from ninetoothed.compiler.runtime import _runtime_literal_key
+
+    if fast_spec is None or ck_spec is None:
+        return None
+
+    try:
+        import torch
+
+        n_public = fast_spec["n_public"]
+        if len(sample_args) != n_public:
+            return None
+
+        tensor_rules = fast_spec["tensor_rules"]
+        scalar_positions = fast_spec["scalar_positions"]
+        writer_positions = fast_spec["writer_positions"]
+        reader_positions = fast_spec["reader_positions"]
+        span_positions = fast_spec["span_positions"]
+        span_pos_index = fast_spec["span_pos_index"]
+        track_positions = fast_spec["track_positions"]
+        has_outputs = fast_spec["has_outputs"]
+        first_output_pos = fast_spec["first_output_pos"]
+
+        tensor_pos_set = {r[0] for r in tensor_rules}
+        scalar_pos_set = set(scalar_positions)
+
+        is_v33 = ck_spec["is_v33"]
+        exp_dev = ck_spec["exp_dev"]
+        plan_descriptors = ck_spec["plan_descriptors"]
+        non_constexpr_indices = ck_spec["non_constexpr_indices"]
+        grid_0, grid_1, grid_2 = ck_spec["grid"]
+
+        ns = dict(ck_spec["base_ns"])
+        ns["_MISS"] = _DIRECT_PLAN_MISS
+        ns["_FORCE_PREPARE"] = _FORCE_PREPARE_SENTINEL
+        ns["_guard_id_box"] = guard_id_box
+        ns["_lit_key"] = _runtime_literal_key
+        ns["_wref"] = weakref.ref
+        ns["_slow_non_overlap"] = fast_spec["slow_non_overlap"]
+
+        outer_conds = list(ck_spec["outer_conds"])
+        call_arg_exprs = []
+        kernel_tensor_align = {}
+
+        for idx, (kind, payload, is_tensor, is_aligned16) in enumerate(
+            plan_descriptors
+        ):
+            if kind == "literal":
+                if payload is None or type(payload) in (int, bool):
+                    call_arg_exprs.append(repr(payload))
+                else:
+                    lit_name = f"_klit_{idx}"
+                    ns[lit_name] = payload
+                    call_arg_exprs.append(lit_name)
+            elif kind == "positional":
+                pos = payload
+                if not isinstance(pos, int) or not (0 <= pos < n_public):
+                    return None
+                call_arg_exprs.append(f"a_{pos}")
+                if is_tensor:
+                    if pos not in tensor_pos_set:
+                        return None
+                    prev_align = kernel_tensor_align.get(pos)
+                    if prev_align is not None and prev_align != is_aligned16:
+                        return None
+                    kernel_tensor_align[pos] = is_aligned16
+                else:
+                    if pos not in scalar_pos_set:
+                        return None
+            else:
+                return None
+
+        bind_lines = [f"    a_{i} = args[{i}]" for i in range(n_public)]
+        meta_conds = []
+
+        for pos, _ndim, _sdims, _edt in tensor_rules:
+            sample_t = sample_args[pos]
+            if type(sample_t) is not torch.Tensor:
+                return None
+            sh_tuple = tuple(sample_t.shape)
+            st_tuple = tuple(sample_t.stride())
+            sh_var = f"_tsh_{pos}"
+            dt_var = f"_tdt_{pos}"
+            ns[sh_var] = torch.Size(sh_tuple)
+            ns[dt_var] = sample_t.dtype
+            meta_conds.append(f"type(a_{pos}) is _Tensor")
+            meta_conds.append(f"a_{pos}.dtype is {dt_var}")
+            meta_conds.append(f"a_{pos}.shape == {sh_var}")
+            if len(sh_tuple) > 0:
+                if _is_strict_contiguous_layout(sh_tuple, st_tuple):
+                    meta_conds.append(f"a_{pos}.is_contiguous()")
+                else:
+                    st_var = f"_tst_{pos}"
+                    ns[st_var] = st_tuple
+                    meta_conds.append(f"a_{pos}.stride() == {st_var}")
+            is_cuda_match = False
+            if getattr(sample_t, "is_cuda", False) and isinstance(exp_dev, int):
+                try:
+                    is_cuda_match = sample_t.get_device() == exp_dev
+                except Exception:  # noqa: BLE001
+                    is_cuda_match = False
+            if is_cuda_match:
+                meta_conds.append(f"a_{pos}.is_cuda")
+                meta_conds.append(f"a_{pos}.get_device() == _exp_dev")
+            else:
+                tdev_var = f"_tdev_{pos}"
+                ns[tdev_var] = sample_t.device
+                meta_conds.append(f"a_{pos}.device == {tdev_var}")
+
+        for pos in scalar_positions:
+            sample_sc = sample_args[pos]
+            sc_type = type(sample_sc)
+            if sc_type not in _FAST_LITERAL_SCALAR_TYPES:
+                return None
+            if sc_type is float and sample_sc != sample_sc:
+                return None
+            if sc_type is complex and (
+                sample_sc.real != sample_sc.real or sample_sc.imag != sample_sc.imag
+            ):
+                return None
+            if sample_sc is None:
+                meta_conds.append(f"a_{pos} is None")
+            elif sc_type is bool:
+                meta_conds.append(f"a_{pos} is {'True' if sample_sc else 'False'}")
+            elif (sc_type is float and sample_sc == 0.0) or sc_type is complex:
+                sct_var = f"_sct_{pos}"
+                sck_var = f"_sck_{pos}"
+                ns[sct_var] = sc_type
+                ns[sck_var] = _runtime_literal_key(sample_sc)
+                meta_conds.append(f"type(a_{pos}) is {sct_var}")
+                meta_conds.append(f"_lit_key(a_{pos}) == {sck_var}")
+            else:
+                sct_var = f"_sct_{pos}"
+                scv_var = f"_scv_{pos}"
+                ns[sct_var] = sc_type
+                ns[scv_var] = sample_sc
+                meta_conds.append(f"type(a_{pos}) is {sct_var}")
+                meta_conds.append(f"a_{pos} == {scv_var}")
+
+        has_alias_check = bool(writer_positions and reader_positions)
+        use_fast_span = has_alias_check and contig_bytes is not None
+        alt_mono_box = [None]
+        ns["_alt_mono_box"] = alt_mono_box
+
+        ptr_positions = tuple(
+            dict.fromkeys(
+                (
+                    *kernel_tensor_align.keys(),
+                    *(span_positions if use_fast_span else ()),
+                )
+            )
+        )
+        ptr_bind_lines = [f"    p_{pos} = a_{pos}.data_ptr()" for pos in ptr_positions]
+        span_conds = []
+        align_conds = []
+        aligned_ptr_names = [
+            f"p_{pos}" for pos, aligned in kernel_tensor_align.items() if aligned
+        ]
+        unaligned_ptr_names = [
+            f"p_{pos}" for pos, aligned in kernel_tensor_align.items() if not aligned
+        ]
+        for pname in aligned_ptr_names:
+            span_conds.append(f"{pname} != 0")
+        if len(aligned_ptr_names) == 1:
+            align_conds.append(f"({aligned_ptr_names[0]} & 15) == 0")
+        elif len(aligned_ptr_names) > 1:
+            align_conds.append(f"(({' | '.join(aligned_ptr_names)}) & 15) == 0")
+        for pname in unaligned_ptr_names:
+            align_conds.append(f"({pname} & 15) != 0")
+
+        if use_fast_span:
+            for w_idx in writer_positions:
+                w_bytes = int(contig_bytes[span_pos_index[w_idx]])
+                for r_idx in reader_positions:
+                    r_bytes = int(contig_bytes[span_pos_index[r_idx]])
+                    span_conds.append(
+                        f"(p_{w_idx} >= p_{r_idx} + {r_bytes} or p_{r_idx} >= p_{w_idx} + {w_bytes})"
+                    )
+
+        run_arg_exprs = (
+            call_arg_exprs
+            if is_v33
+            else [call_arg_exprs[idx] for idx in non_constexpr_indices]
+        )
+        extra_run_args = (", " + ", ".join(run_arg_exprs)) if run_arg_exprs else ""
+
+        lines = [
+            "def mono_fast(args):",
+            "    gid = _guard_id_box[0]",
+            f"    if len(args) != {n_public} or (gid and (gid < 0 or id(args[-1]) == gid)):",
+            "        return _MISS",
+            "    dev = _get_dev()",
+            f"    if not ({' and '.join(outer_conds)}):",
+            "        return _MISS",
+        ]
+        lines.extend(bind_lines)
+        if meta_conds:
+            lines.append(f"    if not ({' and '.join(meta_conds)}):")
+            lines.append("        return _MISS")
+        lines.extend(ptr_bind_lines)
+        if span_conds:
+            lines.append(f"    if not ({' and '.join(span_conds)}):")
+            lines.append("        return _MISS")
+        if has_alias_check and not use_fast_span:
+            lines.append("    if not _slow_non_overlap(args):")
+            lines.append("        return _MISS")
+        if align_conds:
+            lines.append(f"    if not ({' and '.join(align_conds)}):")
+            lines.append("        alt = _alt_mono_box[0]")
+            lines.append("        return _MISS if alt is None else alt(args)")
+
+        tensor_id_exprs = [f"id(a_{pos})" for pos, _, _, _ in tensor_rules]
+        has_tracking = bool(track_positions and tensor_id_exprs)
+        seed_fn = None
+        if has_tracking:
+            ids_tuple_expr = (
+                "("
+                + ", ".join(tensor_id_exprs)
+                + ("," if len(tensor_id_exprs) == 1 else "")
+                + ")"
+            )
+            if len(track_positions) == 1:
+                tpos = track_positions[0]
+                st_box = [
+                    tuple(id(sample_args[pos]) for pos, _, _, _ in tensor_rules),
+                    weakref.ref(sample_args[tpos]),
+                ]
+                ns["_st"] = st_box
+                lines.extend(
+                    (
+                        f"    cur_ids = {ids_tuple_expr}",
+                        "    if cur_ids == _st[0]:",
+                        "        r0 = _st[1]",
+                        "        if r0 is not None and r0() is not None:",
+                        "            _st[0] = None",
+                        "            _st[1] = None",
+                        "            return _FORCE_PREPARE",
+                    )
+                )
+
+                def _seed_single(cur_args, _tpos=tpos, _tr=tensor_rules, _box=st_box):
+                    _box[0] = tuple(id(cur_args[p]) for p, _, _, _ in _tr)
+                    _box[1] = weakref.ref(cur_args[_tpos])
+
+                seed_fn = _seed_single
+            else:
+                st_box = [
+                    tuple(id(sample_args[pos]) for pos, _, _, _ in tensor_rules),
+                    _capture_track_refs(sample_args, track_positions),
+                ]
+                ns["_st"] = st_box
+                ns["_track_pos"] = track_positions
+                ns["_refs_alive"] = _track_refs_alive
+                ns["_cap_refs"] = _capture_track_refs
+                lines.extend(
+                    (
+                        f"    cur_ids = {ids_tuple_expr}",
+                        "    if cur_ids == _st[0] and _refs_alive(_st[1]):",
+                        "        _st[0] = None",
+                        "        _st[1] = ()",
+                        "        return _FORCE_PREPARE",
+                    )
+                )
+
+                def _seed_multi(
+                    cur_args, _tp=track_positions, _tr=tensor_rules, _box=st_box
+                ):
+                    _box[0] = tuple(id(cur_args[p]) for p, _, _, _ in _tr)
+                    _box[1] = _capture_track_refs(cur_args, _tp)
+
+                seed_fn = _seed_multi
+
+        lines.append(
+            f"    _ck_run({grid_0}, {grid_1}, {grid_2}, _get_stream(dev), _ck_func, _ck_packed, None, None, None{extra_run_args})"
+        )
+        if has_tracking:
+            if len(track_positions) == 1:
+                lines.append("    _st[0] = cur_ids")
+                lines.append(f"    _st[1] = _wref(a_{track_positions[0]})")
+            else:
+                lines.append("    _st[0] = cur_ids")
+                lines.append("    _st[1] = _cap_refs(args, _track_pos)")
+
+        if handle is not None and selected_candidate is not None:
+            ns["_handle"] = handle
+            ns["_sel_cand"] = selected_candidate
+            lines.append("    _handle._selected_tuning_candidate = _sel_cand")
+
+        if has_outputs:
+            lines.append(f"    return a_{first_output_pos}")
+        else:
+            lines.append("    return None")
+
+        exec(compile("\n".join(lines), "<ninetoothed-triton-mono-ck>", "exec"), ns)
+        mono_fn = ns["mono_fast"]
+        mono_fn._ninetoothed_seed_track = seed_fn
+        mono_fn._ninetoothed_alt_mono_box = alt_mono_box
+        return mono_fn
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _find_matching_ck_spec(root_ck_fn, sample_args):
+    cur = root_ck_fn
+    for _ in range(4):
+        if cur is None:
+            return None
+        spec = getattr(cur, "_ninetoothed_ck_spec", None)
+        if spec is not None:
+            matched = True
+            for kind, payload, is_tensor, is_aligned16 in spec["plan_descriptors"]:
+                if kind == "positional" and is_tensor:
+                    if not (0 <= payload < len(sample_args)):
+                        matched = False
+                        break
+                    ptr = sample_args[payload].data_ptr()
+                    if is_aligned16:
+                        if ptr == 0 or (ptr & 15) != 0:
+                            matched = False
+                            break
+                    elif (ptr & 15) == 0:
+                        matched = False
+                        break
+            if matched:
+                return spec
+        alt_box = getattr(cur, "_ninetoothed_alt_ck_box", None)
+        cur = alt_box[0] if alt_box is not None else None
+    return None
+
+
+def _register_or_chain_mono(
+    mono_cache,
+    mono_box,
+    mono_key,
+    fast_spec,
+    root_ck_fn,
+    contig_bytes,
+    args,
+    guard_id_box,
+    *,
+    selected_candidate=None,
+    handle=None,
+):
+    head = mono_cache.get(mono_key)
+    if head is False:
+        return
+    if head is None:
+        ck_spec = _find_matching_ck_spec(root_ck_fn, args)
+        compiled_mono = (
+            _compile_monomorphic_ck_launcher(
+                fast_spec,
+                ck_spec,
+                contig_bytes,
+                args,
+                guard_id_box,
+                selected_candidate=selected_candidate,
+                handle=handle,
+            )
+            if ck_spec is not None
+            else None
+        )
+        if len(mono_cache) >= _DIRECT_PLAN_CACHE_SIZE:
+            mono_cache.pop(next(iter(mono_cache)))
+        mono_cache[mono_key] = compiled_mono if compiled_mono is not None else False
+        if compiled_mono is not None:
+            mono_box[0] = compiled_mono
+        return
+
+    # `head` already exists for `mono_key`. If `mono_box[0]` was a different shape's
+    # launcher, activate `head`; if `head` itself missed due to a new 16B alignment
+    # combination, append up to 3 chained alignment variants on `_ninetoothed_alt_mono_box`.
+    if mono_box[0] is not head:
+        seed_fn = getattr(head, "_ninetoothed_seed_track", None)
+        if seed_fn is not None:
+            seed_fn(args)
+        mono_box[0] = head
+        return
+
+    tail = head
+    depth = 0
+    while depth < 3:
+        alt_box = getattr(tail, "_ninetoothed_alt_mono_box", None)
+        if alt_box is None:
+            return
+        if alt_box[0] is None:
+            ck_spec = _find_matching_ck_spec(root_ck_fn, args)
+            if ck_spec is None:
+                return
+            alt_mono = _compile_monomorphic_ck_launcher(
+                fast_spec,
+                ck_spec,
+                contig_bytes,
+                args,
+                guard_id_box,
+                selected_candidate=selected_candidate,
+                handle=handle,
+            )
+            if alt_mono is not None:
+                alt_box[0] = alt_mono
+            return
+        tail = alt_box[0]
+        depth += 1
 
 
 def _capture_track_refs(args, track_positions):
@@ -1154,18 +1640,34 @@ def _single_triton_runtime_launch(
     record_direct = getattr(launch, "_ninetoothed_record_direct", None)
     try_direct = getattr(launch, "_ninetoothed_try_direct", None)
     try_direct_fast = getattr(launch, "_ninetoothed_try_direct_fast", None)
+    get_direct_call = getattr(launch, "_ninetoothed_get_direct_call", None)
     direct_check_enabled = record_direct is not None and try_direct is not None
     fast_raw = getattr(fast_preprocessor, "_ninetoothed_fast_raw", None)
     fast_ids_fn = getattr(fast_preprocessor, "_ninetoothed_fast_ids", None)
     fast_track_pos = getattr(
         fast_preprocessor, "_ninetoothed_track_positions", ()
     )
+    fast_spec = getattr(fast_preprocessor, "_ninetoothed_fast_spec", None)
     use_fast_direct = (
         try_direct_fast is not None
         and fast_raw is not None
         and (fast_direct_safe or validate_bindings is None)
     )
     prepared_calls = {}
+    _guard_id_box = [0]
+    _mono_box = [None]
+    _force_box = [False]
+    _mono_cache = {}
+
+    def _sync_guard_id():
+        if last_unprepared_refs:
+            _guard_id_box[0] = -1
+        elif not prepared_calls:
+            _guard_id_box[0] = 0
+        elif len(prepared_calls) == 1 and active_last_pos_id is not None:
+            _guard_id_box[0] = active_last_pos_id
+        else:
+            _guard_id_box[0] = -1
 
     def evict(identity, token):
         nonlocal active, active_identity, active_last_pos_id
@@ -1178,6 +1680,7 @@ def _single_triton_runtime_launch(
             active = None
             active_identity = None
             active_last_pos_id = None
+        _sync_guard_id()
 
     def activate(identity, prepared):
         nonlocal active, active_identity, active_last_pos_id
@@ -1199,6 +1702,7 @@ def _single_triton_runtime_launch(
             active_last_pos_id = identity[-1]
         else:
             active_last_pos_id = None
+        _sync_guard_id()
 
     def remember(identity, prepared):
         token = object()
@@ -1229,8 +1733,21 @@ def _single_triton_runtime_launch(
     def verified(*args, **kwargs):
         nonlocal last_unprepared_identity, last_unprepared_refs
         nonlocal last_fast_ids, last_fast_refs
+        force_prepare = False
+        if _force_box[0]:
+            _force_box[0] = False
+            force_prepare = True
+        elif not kwargs and not last_unprepared_refs:
+            mf = _mono_box[0]
+            if mf is not None:
+                hit = mf(args)
+                if hit is not _DIRECT_PLAN_MISS:
+                    if hit is not _FORCE_PREPARE_SENTINEL:
+                        return hit
+                    force_prepare = True
+
         active_snapshot = active
-        if active_snapshot is not None or prepared_calls:
+        if not force_prepare and (active_snapshot is not None or prepared_calls):
             if not (
                 active_snapshot is not None
                 and not kwargs
@@ -1270,20 +1787,22 @@ def _single_triton_runtime_launch(
 
                 cached = prepared_calls.pop(identity, None)
 
-                if cached is not None and cached.matches(
-                    args,
-                    kwargs,
-                    identity_verified=True,
-                    call_key=call_key,
-                ):
-                    prepared_calls[identity] = cached
-                    activate(identity, cached)
+                if cached is not None:
+                    if cached.matches(
+                        args,
+                        kwargs,
+                        identity_verified=True,
+                        call_key=call_key,
+                    ):
+                        prepared_calls[identity] = cached
+                        activate(identity, cached)
 
-                    return cached.invoker(cached, args, kwargs)
+                        return cached.invoker(cached, args, kwargs)
+                    _sync_guard_id()
 
-        force_prepare = False
         if (
-            direct_check_enabled
+            not force_prepare
+            and direct_check_enabled
             and has_direct is not None
             and has_direct()
             and fast_preprocessor is not None
@@ -1298,12 +1817,24 @@ def _single_triton_runtime_launch(
                         last_fast_refs = ()
                         force_prepare = True
                     else:
-                        hit = try_direct_fast(raw_res[2], args)
+                        plan_key = raw_res[2]
+                        hit = try_direct_fast(plan_key, args)
                         if hit is not _DIRECT_PLAN_MISS:
                             if fast_track_pos:
                                 last_fast_ids = f_ids
                                 last_fast_refs = _capture_track_refs(
                                     args, fast_track_pos
+                                )
+                            if fast_spec is not None and get_direct_call is not None:
+                                _register_or_chain_mono(
+                                    _mono_cache,
+                                    _mono_box,
+                                    plan_key,
+                                    fast_spec,
+                                    get_direct_call(plan_key),
+                                    raw_res[3],
+                                    args,
+                                    _guard_id_box,
                                 )
                             return hit
             else:
@@ -1362,6 +1893,7 @@ def _single_triton_runtime_launch(
                 last_fast_refs = ()
                 last_unprepared_identity = raw_identity
                 last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
+                _sync_guard_id()
                 return hit
 
             prepared = launch._ninetoothed_prepare(args, kwargs, public=public)
@@ -1371,6 +1903,7 @@ def _single_triton_runtime_launch(
             last_fast_refs = ()
             last_unprepared_identity = None
             last_unprepared_refs = ()
+            _sync_guard_id()
             prepared = launch._ninetoothed_prepare(args, kwargs)
             _maybe_record_cold(args, kwargs, prepared)
 
@@ -1389,6 +1922,8 @@ def _single_triton_runtime_launch(
 
     verified._ninetoothed_prepare = launch._ninetoothed_prepare
     verified._ninetoothed_invoke_prepared = launch._ninetoothed_invoke_prepared
+    verified._ninetoothed_mono_box = _mono_box
+    verified._ninetoothed_force_prepare_box = _force_box
 
     return verified
 
@@ -1709,7 +2244,9 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
             grid_2 = int(grid_val[2]) if len(grid_val) > 2 else 1
 
             launch_meta_fn = getattr(ck, "launch_metadata", None)
-            if callable(launch_meta_fn):
+            if callable(launch_meta_fn) and not (
+                is_v33 and isinstance(getattr(enter_hook_obj, "calls", None), list)
+            ):
                 sample_stream = driver.active.get_current_stream(dev)
                 meta_args = (
                     tuple(bound_args.values()) if is_v33 else tuple(expected_nc_vals)
@@ -1780,12 +2317,17 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                     f"_gd_{g_idx}.get({g_name!r}, _MISSING) == _gv_{g_idx}"
                 )
 
+            ck_base_ns = {k: v for k, v in ns.items() if k != "_fallback"}
+            ck_outer_conds = tuple(outer_conds)
+            plan_descriptors = []
+
             arg_bind_lines = []
             arg_guards = []
             call_arg_exprs = []
 
             for idx, (p, bound_val) in enumerate(ordered_plan):
                 if isinstance(p, Literal):
+                    plan_descriptors.append(("literal", p.value, False, None))
                     if p.value is None or type(p.value) in (int, bool):
                         call_arg_exprs.append(repr(p.value))
                     else:
@@ -1793,6 +2335,15 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                         ns[lit_name] = p.value
                         call_arg_exprs.append(lit_name)
                 elif isinstance(p, CallRef):
+                    is_t_bval = isinstance(bound_val, torch.Tensor)
+                    plan_descriptors.append(
+                        (
+                            p.kind,
+                            p.key,
+                            is_t_bval,
+                            ((bound_val.data_ptr() & 15) == 0) if is_t_bval else None,
+                        )
+                    )
                     src_expr = (
                         f"_args[{p.key!r}]"
                         if p.kind == "positional"
@@ -1876,7 +2427,17 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
                 compile("\n".join(lines), "<ninetoothed-triton-ck-invoke>", "exec"),
                 ns,
             )
-            return ns["fast_ck_invoke"]
+            fast_ck_fn = ns["fast_ck_invoke"]
+            fast_ck_fn._ninetoothed_ck_spec = {
+                "is_v33": is_v33,
+                "exp_dev": dev,
+                "grid": (grid_0, grid_1, grid_2),
+                "base_ns": ck_base_ns,
+                "outer_conds": ck_outer_conds,
+                "plan_descriptors": tuple(plan_descriptors),
+                "non_constexpr_indices": non_constexpr_indices,
+            }
+            return fast_ck_fn
         except Exception:  # noqa: BLE001
             return None
 
@@ -1970,19 +2531,53 @@ def _triton_prepare_invocation(function, kernel, *, static_bake=False):
         if not _supports_ck_fast_launch(grid_val):
             return InvocationPlan(direct_call, False)
 
+        def make_promoting_fallback(depth):
+            if depth >= 4:
+                return direct_call, None
+            alt_ck_box = [None]
+            attempts = [0]
+
+            def fallback_and_promote(_args, _kwargs):
+                nxt = alt_ck_box[0]
+                if nxt is not None:
+                    return nxt(_args, _kwargs)
+                direct_call(_args, _kwargs)
+                if attempts[0] >= 4:
+                    return
+                attempts[0] += 1
+                next_fb, next_box = make_promoting_fallback(depth + 1)
+                promoted = _try_compile_ck_launcher(
+                    grid_val,
+                    planned_call.args,
+                    planned_call.kwargs,
+                    next_fb,
+                    _args,
+                    _kwargs,
+                )
+                if promoted is not None:
+                    promoted._ninetoothed_alt_ck_box = next_box
+                    alt_ck_box[0] = promoted
+
+            return fallback_and_promote, alt_ck_box
+
         plan_box = [None]
 
         def promote_on_first_call(_args, _kwargs):
             direct_call(_args, _kwargs)
+            fb_fn, alt_ck_box = make_promoting_fallback(1)
             promoted = _try_compile_ck_launcher(
                 grid_val,
                 planned_call.args,
                 planned_call.kwargs,
-                direct_call,
+                fb_fn,
                 _args,
                 _kwargs,
             )
-            target_call = promoted if promoted is not None else direct_call
+            if promoted is not None:
+                promoted._ninetoothed_alt_ck_box = alt_ck_box
+                target_call = promoted
+            else:
+                target_call = direct_call
             if plan_box[0] is not None:
                 object.__setattr__(plan_box[0], "call", target_call)
 
@@ -2169,15 +2764,34 @@ def _tuned_runtime_launch(
         cand: getattr(cand, "_ninetoothed_try_direct_fast", None)
         for cand in candidates_by_launch
     }
+    get_direct_call_by_cand = {
+        cand: getattr(cand, "_ninetoothed_get_direct_call", None)
+        for cand in candidates_by_launch
+    }
     fast_raw = getattr(fast_preprocessor, "_ninetoothed_fast_raw", None)
     fast_ids_fn = getattr(fast_preprocessor, "_ninetoothed_fast_ids", None)
     fast_track_pos = getattr(
         fast_preprocessor, "_ninetoothed_track_positions", ()
     )
+    fast_spec = getattr(fast_preprocessor, "_ninetoothed_fast_spec", None)
     use_fast_direct = fast_raw is not None and (
         fast_direct_safe or validate_bindings is None
     )
     prepared_calls = {}
+    _guard_id_box = [0]
+    _mono_box = [None]
+    _force_box = [False]
+    _mono_cache = {}
+
+    def _sync_guard_id():
+        if last_unprepared_refs:
+            _guard_id_box[0] = -1
+        elif not prepared_calls:
+            _guard_id_box[0] = 0
+        elif len(prepared_calls) == 1 and active_last_pos_id is not None:
+            _guard_id_box[0] = active_last_pos_id
+        else:
+            _guard_id_box[0] = -1
 
     def evict(identity, token):
         nonlocal active, active_identity, active_last_pos_id
@@ -2190,6 +2804,7 @@ def _tuned_runtime_launch(
             active = None
             active_identity = None
             active_last_pos_id = None
+        _sync_guard_id()
 
     def activate(identity, entry):
         nonlocal active, active_identity, active_last_pos_id
@@ -2202,6 +2817,7 @@ def _tuned_runtime_launch(
             and identity[0] == len(identity) - 1
             else None
         )
+        _sync_guard_id()
         record(entry[1])
 
     def record(selected):
@@ -2233,11 +2849,24 @@ def _tuned_runtime_launch(
     def launch(*args, **kwargs):
         nonlocal last_unprepared_identity, last_unprepared_refs
         nonlocal last_fast_ids, last_fast_refs
+        force_prepare = False
+        if _force_box[0]:
+            _force_box[0] = False
+            force_prepare = True
+        elif not kwargs and not last_unprepared_refs:
+            mf = _mono_box[0]
+            if mf is not None:
+                hit = mf(args)
+                if hit is not _DIRECT_PLAN_MISS:
+                    if hit is not _FORCE_PREPARE_SENTINEL:
+                        return hit
+                    force_prepare = True
+
         active_snapshot = active
         cached = None
         identity = None
 
-        if active_snapshot is not None or prepared_calls:
+        if not force_prepare and (active_snapshot is not None or prepared_calls):
             if not (
                 active_snapshot is not None
                 and not kwargs
@@ -2266,21 +2895,23 @@ def _tuned_runtime_launch(
 
                 cached = prepared_calls.pop(identity, None)
 
-                if cached is not None and cached[2].matches(
-                    args,
-                    kwargs,
-                    identity_verified=True,
-                ):
-                    prepared_calls[identity] = cached
-                    activate(identity, cached)
+                if cached is not None:
+                    if cached[2].matches(
+                        args,
+                        kwargs,
+                        identity_verified=True,
+                    ):
+                        prepared_calls[identity] = cached
+                        activate(identity, cached)
 
-                    return cached[1]._ninetoothed_invoke_prepared(
-                        cached[2], args, kwargs
-                    )
+                        return cached[1]._ninetoothed_invoke_prepared(
+                            cached[2], args, kwargs
+                        )
+                    _sync_guard_id()
 
-        force_prepare = False
         if (
-            fast_preprocessor is not None
+            not force_prepare
+            and fast_preprocessor is not None
             and peek_best_fn is not None
             and not last_unprepared_refs
         ):
@@ -2299,15 +2930,16 @@ def _tuned_runtime_launch(
                             last_fast_refs = ()
                             force_prepare = True
                         else:
+                            plan_key = raw_res[2]
                             try_fast = try_fast_by_cand.get(fast_selected)
                             if try_fast is not None:
-                                hit = try_fast(raw_res[2], args)
+                                hit = try_fast(plan_key, args)
                             else:
                                 try_d = getattr(
                                     fast_selected, "_ninetoothed_try_direct", None
                                 )
                                 hit = (
-                                    try_d(raw_res[2], args, kwargs, raw_res[1])
+                                    try_d(plan_key, args, kwargs, raw_res[1])
                                     if try_d is not None
                                     else _DIRECT_PLAN_MISS
                                 )
@@ -2317,9 +2949,24 @@ def _tuned_runtime_launch(
                                     last_fast_refs = _capture_track_refs(
                                         args, fast_track_pos
                                     )
-                                handle._selected_tuning_candidate = (
-                                    candidates_by_launch[fast_selected]
-                                )
+                                sel_cand_meta = candidates_by_launch[fast_selected]
+                                handle._selected_tuning_candidate = sel_cand_meta
+                                if try_fast is not None and fast_spec is not None:
+                                    get_dc = get_direct_call_by_cand.get(
+                                        fast_selected
+                                    )
+                                    _register_or_chain_mono(
+                                        _mono_cache,
+                                        _mono_box,
+                                        (fast_selected, plan_key),
+                                        fast_spec,
+                                        get_dc(plan_key) if get_dc is not None else None,
+                                        raw_res[3],
+                                        args,
+                                        _guard_id_box,
+                                        selected_candidate=sel_cand_meta,
+                                        handle=handle,
+                                    )
                                 return hit
             else:
                 fast_res = fast_preprocessor(args, kwargs)
@@ -2453,6 +3100,7 @@ def _tuned_runtime_launch(
                     last_fast_refs = ()
                     last_unprepared_identity = identity
                     last_unprepared_refs = _plain_tensor_weakrefs(args, kwargs)
+                    _sync_guard_id()
                     record(selected)
                     return hit
 
@@ -2460,6 +3108,7 @@ def _tuned_runtime_launch(
         last_fast_refs = ()
         last_unprepared_identity = None
         last_unprepared_refs = ()
+        _sync_guard_id()
 
         try:
             prepared = selected._ninetoothed_prepare(args, kwargs, public=public)
@@ -2483,6 +3132,9 @@ def _tuned_runtime_launch(
         remember_best_effort(identity, selection_key, selected, prepared)
 
         return result
+
+    launch._ninetoothed_mono_box = _mono_box
+    launch._ninetoothed_force_prepare_box = _force_box
 
     return launch
 

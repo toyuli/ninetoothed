@@ -818,10 +818,89 @@ def _triton_tuning_candidates(
         schedule.get("num_stages"),
         default=3,
     )
+    padding_only_meta: frozenset[str] = frozenset()
+    reduction = schedule.get("reduction", {})
+    if (
+        schedule.get("granularity") == "parallel-reduction"
+        and isinstance(reduction, Mapping)
+        and reduction.get("mode") == "row-vector"
+        and sum(str(ax).strip() != "1" for ax in reduction.get("program_shape", ()))
+        <= 1
+        and not schedule.get("row_group", {}).get("enabled")
+        and not schedule.get("block_reductions", {}).get("enabled")
+        and not schedule.get("layout_tile")
+    ):
+        extent_text = str(reduction.get("extent", ""))
+        ssa_dict = metadata.get("ssa", {})
+        ssa_shapes: dict[str, tuple[str, ...]] = {}
+        for inp_d in ssa_dict.get("inputs", ()) if isinstance(ssa_dict, Mapping) else ():
+            if isinstance(inp_d, Mapping) and "name" in inp_d:
+                t_d = inp_d.get("type", {})
+                if isinstance(t_d, Mapping):
+                    ssa_shapes[str(inp_d["name"])] = tuple(
+                        str(x) for x in t_d.get("shape", ())
+                    )
+        op_value_texts = []
+
+        def _collect_op_texts(blocks_list):
+            for blk in blocks_list or ():
+                for arg_d in blk.get("args", ()) if isinstance(blk, Mapping) else ():
+                    if isinstance(arg_d, Mapping) and "name" in arg_d:
+                        t_d = arg_d.get("type", {})
+                        if isinstance(t_d, Mapping):
+                            ssa_shapes[str(arg_d["name"])] = tuple(
+                                str(x) for x in t_d.get("shape", ())
+                            )
+                for op_d in blk.get("operations", ()) if isinstance(blk, Mapping) else ():
+                    if not isinstance(op_d, Mapping):
+                        continue
+                    for res_d in op_d.get("results", ()):
+                        if isinstance(res_d, Mapping) and "name" in res_d:
+                            t_d = res_d.get("type", {})
+                            if isinstance(t_d, Mapping):
+                                ssa_shapes[str(res_d["name"])] = tuple(
+                                    str(x) for x in t_d.get("shape", ())
+                                )
+                    opnds = tuple(op_d.get("operands", ()))
+                    op_value_texts.append(str(opnds))
+                    attrs_d = op_d.get("attrs", {})
+                    if isinstance(attrs_d, Mapping):
+                        for ak, av in attrs_d.items():
+                            if ak != "target_shape":
+                                op_value_texts.append(str(av))
+                    if op_d.get("opcode") == "shape.dim" and isinstance(
+                        attrs_d, Mapping
+                    ):
+                        if not attrs_d.get("source"):
+                            sh_t = ssa_shapes.get(str(opnds[0])) if opnds else None
+                            raw_dim = attrs_d.get("dim")
+                            if sh_t is not None and isinstance(raw_dim, int):
+                                idx_d = raw_dim + len(sh_t) if raw_dim < 0 else raw_dim
+                                if 0 <= idx_d < len(sh_t):
+                                    op_value_texts.append(sh_t[idx_d])
+                                else:
+                                    op_value_texts.append("HAS_DYNAMIC_SHAPE_DIM")
+                            else:
+                                op_value_texts.append("HAS_DYNAMIC_SHAPE_DIM")
+                    _collect_op_texts(op_d.get("regions", ()))
+
+        _collect_op_texts(ssa_dict.get("blocks", ()) if isinstance(ssa_dict, Mapping) else ())
+        joined_ops_text = " ".join(op_value_texts)
+        if "HAS_DYNAMIC_SHAPE_DIM" not in joined_ops_text:
+            padding_only_meta = frozenset(
+                sym
+                for sym in arranged.meta_domains
+                if sym not in arranged.bindings
+                and sym not in extent_text
+                and sym not in joined_ops_text
+            )
+
     candidates = []
 
     for meta, num_warps, num_stages in itertools.product(
-        _meta_parameter_configurations(arranged), warps, stages
+        _meta_parameter_configurations(arranged, pin_minimum=padding_only_meta),
+        warps,
+        stages,
     ):
         meta_id = "_".join(
             f"{remove_prefixes(name)}-{value}" for name, value in meta.items()
@@ -975,7 +1054,9 @@ def _layout_transfer_candidate_is_legal(layout_transfer, meta, private_meta):
     return numel <= 1 << 20
 
 
-def _meta_parameter_configurations(module) -> tuple[dict[str, int], ...]:
+def _meta_parameter_configurations(
+    module, *, pin_minimum: frozenset[str] = frozenset()
+) -> tuple[dict[str, int], ...]:
     symbols = {
         name: domain
         for name, domain in module.meta_domains.items()
@@ -986,14 +1067,16 @@ def _meta_parameter_configurations(module) -> tuple[dict[str, int], ...]:
         return ({},)
 
     names = tuple(sorted(symbols))
-    values = tuple(
-        tuple(
+    raw_values = []
+    for name in names:
+        domain = symbols[name]
+        vals = tuple(
             value
             for value in range(domain["lower"], domain["upper"] + 1)
             if not domain["power_of_two"] or (value > 0 and value & (value - 1) == 0)
         )
-        for domain in (symbols[name] for name in names)
-    )
+        raw_values.append(vals[:1] if (name in pin_minimum and vals) else vals)
+    values = tuple(raw_values)
     configurations = tuple(
         configuration
         for combination in itertools.product(*values)
@@ -1001,6 +1084,8 @@ def _meta_parameter_configurations(module) -> tuple[dict[str, int], ...]:
             module, configuration := dict(zip(names, combination))
         )
     )
+    if not configurations and pin_minimum:
+        return _meta_parameter_configurations(module)
 
     if not configurations:
         raise ValueError(
