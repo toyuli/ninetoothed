@@ -6,6 +6,7 @@ plans before lowering.  Backend-specific code is limited to spelling scalar
 expressions, loops, buffers, and launch wrappers.
 """
 
+import ast
 import json
 import re
 from dataclasses import replace
@@ -80,6 +81,7 @@ from ninetoothed.compiler.passes import (
     refresh_program_facts,
 )
 from ninetoothed.ir import Kernel, TensorSpec, ir_to_dict, ssa
+from ninetoothed.naming import is_meta as _is_meta
 from ninetoothed.targets import _target_context_from_snapshot
 
 _BINARY = {
@@ -236,6 +238,200 @@ def _row_reduction_schedule(
     return reduction
 
 
+def _python_int_expr_to_sympy(expr_text: str, sympy_mod):
+    """Parse an integer index expression (supporting Python `//`, `%`, `floor`, `Mod`, `tl.*`) into SymPy."""
+    tree = ast.parse(expr_text, mode="eval").body
+
+    def conv(node: ast.AST):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return sympy_mod.Integer(node.value)
+        if isinstance(node, ast.Name):
+            return sympy_mod.Symbol(node.id, integer=True)
+        if isinstance(node, ast.UnaryOp):
+            val = conv(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return val
+            if isinstance(node.op, ast.USub):
+                return -val
+        if isinstance(node, ast.BinOp):
+            lhs = conv(node.left)
+            rhs = conv(node.right)
+            if isinstance(node.op, ast.Add):
+                return lhs + rhs
+            if isinstance(node.op, ast.Sub):
+                return lhs - rhs
+            if isinstance(node.op, ast.Mult):
+                return lhs * rhs
+            if isinstance(node.op, ast.FloorDiv):
+                return sympy_mod.floor(lhs / rhs)
+            if isinstance(node.op, ast.Mod):
+                return sympy_mod.Mod(lhs, rhs)
+        if isinstance(node, ast.Call) and not node.keywords:
+            if isinstance(node.func, ast.Name):
+                if node.func.id == "floor" and len(node.args) == 1:
+                    first = node.args[0]
+                    if isinstance(first, ast.BinOp) and isinstance(first.op, ast.Div):
+                        return sympy_mod.floor(conv(first.left) / conv(first.right))
+                    return sympy_mod.floor(conv(first))
+                if node.func.id == "Mod" and len(node.args) == 2:
+                    return sympy_mod.Mod(conv(node.args[0]), conv(node.args[1]))
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "tl"
+            ):
+                tag = re.sub(r"\W+", "_", ast.unparse(node)).strip("_")
+                return sympy_mod.Symbol(f"__nt_tl_{tag}", integer=True)
+        raise ValueError(f"Unsupported integer index AST in SymPy conversion: {ast.dump(node)}")
+
+    return conv(tree)
+
+
+def _candidate_periodic_divisors(off_sym, idx_sym, v_sym, extent: int, sympy_mod) -> list[int]:
+    cands: set[int] = set()
+    for m_atom in off_sym.atoms(sympy_mod.Mod):
+        if m_atom.args[1].is_Integer and int(m_atom.args[1]) >= 2:
+            cands.add(int(m_atom.args[1]))
+    for fl_atom in idx_sym.atoms(sympy_mod.floor):
+        _num, den = sympy_mod.fraction(sympy_mod.together(fl_atom.args[0]))
+        if den.is_Integer and int(den) >= 2 and v_sym in fl_atom.free_symbols:
+            cands.add(int(den))
+    return sorted(
+        v for v in cands if extent % v == 0 and 2 <= (extent // v) <= 16
+    )
+
+
+def _match_periodic_offset_mod(off_sym, v_sym, period_v: int, sympy_mod, *, allowed_guards=None):
+    """Return `(guard_sym_name_or_None, off_zero_int_or_sym)` if `off_sym == off_zero + Mod(v_sym, period_v)`."""
+    off_zero = off_sym.subs({v_sym: 0})
+    if (
+        v_sym not in off_zero.free_symbols
+        and sympy_mod.simplify(off_sym - off_zero - sympy_mod.Mod(v_sym, period_v)) == 0
+    ):
+        return None, off_zero
+    for sym in sorted(off_sym.free_symbols - {v_sym}, key=lambda s: s.name):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*_size_\d+", sym.name):
+            continue
+        if allowed_guards is not None and sym.name not in allowed_guards:
+            continue
+        off_sub = off_sym.subs({sym: period_v})
+        zero_sub = off_sub.subs({v_sym: 0})
+        if (
+            v_sym not in zero_sub.free_symbols
+            and sympy_mod.simplify(off_sub - zero_sub - sympy_mod.Mod(v_sym, period_v))
+            == 0
+        ):
+            return sym.name, zero_sub
+    return False, None
+
+
+def _find_idx_periodic_guard(idx_tmpls, v_sym, period_v: int, num_bags: int, sympy_mod, *, allowed_guards=None):
+    """Return `guard_sym_name_or_None` if `idx_tmpls[0]` depends on `v_sym` only via `floor(v_sym / period_v)`, or `False`."""
+    extent = period_v * num_bags
+    q_expr = sympy_mod.floor(v_sym / period_v)
+    b_dummy = sympy_mod.Symbol("__nt_bag_b", integer=True)
+    idx_lin_sym = _python_int_expr_to_sympy(
+        str(idx_tmpls[0].get("linear_offset", "")), sympy_mod
+    )
+    off_syms = [
+        _python_int_expr_to_sympy(str(o_s), sympy_mod)
+        for o_s in idx_tmpls[0].get("offsets", ())
+    ]
+    raw_clauses = [
+        cl.strip()
+        for cl in str(idx_tmpls[0].get("mask", "True")).split("&")
+        if cl.strip() and v_sym.name in _symbols_in_text(cl)
+    ]
+
+    all_free = set(idx_lin_sym.free_symbols)
+    for o_s in off_syms:
+        all_free.update(o_s.free_symbols)
+    for cl_s in raw_clauses:
+        for s_tok in _symbols_in_text(cl_s):
+            all_free.add(sympy_mod.Symbol(s_tok, integer=True))
+
+    cand_subs: list[tuple[str | None, dict]] = [(None, {})]
+    for sym in sorted(all_free - {v_sym}, key=lambda s: s.name):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*_size_\d+", sym.name):
+            continue
+        if allowed_guards is not None and sym.name not in allowed_guards:
+            continue
+        cand_subs.append((sym.name, {sym: num_bags}))
+
+    for g_name, sub_map in cand_subs:
+        lin_sub = idx_lin_sym.subs(sub_map) if sub_map else idx_lin_sym
+        if v_sym in lin_sub.subs({q_expr: b_dummy}).free_symbols:
+            continue
+        if any(
+            v_sym in (o_s.subs(sub_map) if sub_map else o_s).subs({q_expr: b_dummy}).free_symbols
+            for o_s in off_syms
+        ):
+            continue
+        mask_ok = True
+        mod_expr = sympy_mod.Mod(v_sym, period_v)
+        for cl_s in raw_clauses:
+            inner = _strip_outer_parens(cl_s)
+            if inner in {f"{v_sym.name} >= 0", f"0 <= {v_sym.name}"}:
+                continue
+            for cmp_tok in ("<=", ">=", "==", "!=", "<", ">"):
+                if cmp_tok in inner:
+                    lhs_s, rhs_s = (p.strip() for p in inner.split(cmp_tok, 1))
+                    lhs_sym = _python_int_expr_to_sympy(lhs_s, sympy_mod)
+                    rhs_sym = _python_int_expr_to_sympy(rhs_s, sympy_mod)
+                    if sub_map:
+                        lhs_sym = lhs_sym.subs(sub_map)
+                        rhs_sym = rhs_sym.subs(sub_map)
+                    if (
+                        cmp_tok == ">="
+                        and rhs_sym.is_Integer
+                        and int(rhs_sym) <= 0
+                        and (
+                            sympy_mod.simplify(lhs_sym - v_sym) == 0
+                            or sympy_mod.simplify(lhs_sym - mod_expr) == 0
+                        )
+                    ):
+                        break
+                    if (
+                        cmp_tok == "<="
+                        and lhs_sym.is_Integer
+                        and int(lhs_sym) <= 0
+                        and (
+                            sympy_mod.simplify(rhs_sym - v_sym) == 0
+                            or sympy_mod.simplify(rhs_sym - mod_expr) == 0
+                        )
+                    ):
+                        break
+                    if (
+                        cmp_tok == "<"
+                        and rhs_sym.is_Integer
+                        and (
+                            (
+                                int(rhs_sym) >= extent
+                                and sympy_mod.simplify(lhs_sym - v_sym) == 0
+                            )
+                            or (
+                                int(rhs_sym) >= period_v
+                                and sympy_mod.simplify(lhs_sym - mod_expr) == 0
+                            )
+                        )
+                    ):
+                        break
+                    if (
+                        v_sym not in lhs_sym.subs({q_expr: b_dummy}).free_symbols
+                        and v_sym not in rhs_sym.subs({q_expr: b_dummy}).free_symbols
+                    ):
+                        break
+                    mask_ok = False
+                    break
+            else:
+                mask_ok = False
+            if not mask_ok:
+                break
+        if mask_ok:
+            return g_name
+    return False
+
+
 def _program_uses_kronecker_delta_reduction(
     program: ssa.Program,
     target: _Target,
@@ -259,6 +455,7 @@ def _program_uses_kronecker_delta_reduction(
     except (KeyError, TypeError, ValueError):
         return False
 
+    extent = _static_integer(reduction.get("extent"))
     val_coord = f"value_{axis}"
     red_name = str(reduction["reductions"][0])
     op_map = {
@@ -308,22 +505,129 @@ def _program_uses_kronecker_delta_reduction(
             if len(idx_tmpls) != 1 or len(off_tmpls) != 1:
                 continue
             idx_lin = str(idx_tmpls[0].get("linear_offset", ""))
-            if val_coord in _symbols_in_text(idx_lin):
-                continue
             off_dim = int(off_op.attrs.get("dim", 0) or 0)
             off_list = tuple(off_tmpls[0].get("offsets", ()))
             if not (0 <= off_dim < len(off_list)):
                 continue
             try:
-                v_sym = sympy.Symbol(val_coord)
-                off_expr = sympy.sympify(str(off_list[off_dim]))
+                v_sym = sympy.Symbol(val_coord, integer=True)
+                off_expr = _python_int_expr_to_sympy(str(off_list[off_dim]), sympy)
                 off_zero = off_expr.subs({v_sym: 0})
-                if sympy.simplify(off_expr - off_zero - v_sym) == 0:
+                if (
+                    val_coord not in _symbols_in_text(idx_lin)
+                    and sympy.simplify(off_expr - off_zero - v_sym) == 0
+                ):
                     return True
+                if extent is not None and extent >= 4:
+                    idx_lin_sym = _python_int_expr_to_sympy(idx_lin, sympy)
+                    cand_periods = _candidate_periodic_divisors(
+                        off_expr, idx_lin_sym, v_sym, extent, sympy
+                    )
+                    for period_v in cand_periods:
+                        matched_guard, _z_sub = _match_periodic_offset_mod(
+                            off_expr, v_sym, period_v, sympy
+                        )
+                        if matched_guard is False:
+                            continue
+                        idx_guard = _find_idx_periodic_guard(
+                            idx_tmpls, v_sym, period_v, extent // period_v, sympy
+                        )
+                        if idx_guard is not False:
+                            return True
             except Exception:  # noqa: BLE001
                 continue
 
     return False
+
+
+def _program_uses_multirow_block_reduction(
+    program: ssa.Program,
+    target: _Target,
+    reduction: Mapping[str, Any] | None,
+    kernel: Kernel,
+) -> bool:
+    if (
+        reduction is None
+        or target.backend.value != "triton"
+        or target.c_style_syntax
+        or len(program.blocks) != 1
+    ):
+        return False
+
+    t_meta = (
+        kernel.compiler_options.get("target", {})
+        .get("profile", {})
+        .get("metadata", {})
+    )
+    if t_meta.get("triton_grid_limit") is not None:
+        return False
+
+    schedule = program.metadata.get("schedule", {})
+    if isinstance(schedule, Mapping) and (
+        schedule.get("row_group", {}).get("enabled")
+        or schedule.get("block_reductions", {}).get("enabled")
+    ):
+        return False
+
+    v_shape = tuple(str(x) for x in reduction.get("value_shape", ()))
+    p_shape = tuple(str(x) for x in reduction.get("parallel_shape", ()))
+    r_shape = tuple(str(x) for x in reduction.get("result_shape", ()))
+    o_shape = tuple(str(x) for x in reduction.get("program_shape", ()))
+    ext_int = _static_integer(reduction.get("extent"))
+    try:
+        red_axis = int(reduction["axis"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+    if (
+        len(v_shape) != 2
+        or red_axis != 1
+        or p_shape != (v_shape[0],)
+        or r_shape != (v_shape[0],)
+        or not o_shape
+        or sum(ax.strip() != "1" for ax in o_shape) > 1
+        or not _is_meta(v_shape[0])
+        or ext_int is None
+        or not (1 <= ext_int <= 9)
+    ):
+        return False
+
+    if any(t.jagged_dim is not None for t in kernel.tensors):
+        return False
+
+    ops = program.blocks[0].operations
+    stores = tuple(op for op in ops if op.opcode == "mem.store")
+    if (
+        len(stores) != 1
+        or stores[0] is not ops[-1]
+        or stores[0].attrs.get("indices")
+        or stores[0].attrs.get("source")
+    ):
+        return False
+
+    out_target = stores[0].operands[1]
+    if any(out_target in op.operands for op in ops[:-1]):
+        return False
+
+    for op in ops:
+        if op.regions:
+            return False
+        if not (
+            op.opcode.startswith(("arith.", "math.", "cmp.", "dtype."))
+            or op.opcode
+            in {
+                "reduce.sum",
+                "reduce.max",
+                "reduce.min",
+                "tensor.cast",
+                "shape.dim",
+                "select.where",
+                "mem.store",
+            }
+        ):
+            return False
+
+    return True
 
 
 def _static_integer(value) -> int | None:
@@ -427,6 +731,11 @@ def _render_source(
     program = kernel.ssa
     assert program is not None
     reduction_schedule = _row_reduction_schedule(program, target)
+    multirow_block_red = _program_uses_multirow_block_reduction(
+        program, target, reduction_schedule, kernel
+    )
+    if multirow_block_red:
+        reduction_schedule = None
     row_group = program.metadata.get("schedule", {}).get("row_group", {})
     group_mapping = row_group.get("mapping") if row_group.get("enabled") else None
     block = program.blocks[0] if program.blocks else ssa.Block()
@@ -532,7 +841,8 @@ def _render_source(
         target.vector_value_semantics
         and split_outer_inner
         and (
-            (len(value_axes) == 2 and has_dot)
+            multirow_block_red
+            or (len(value_axes) == 2 and has_dot)
             or (
                 program.metadata.get("schedule", {})
                 .get("block_reductions", {})
@@ -1487,25 +1797,45 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
 
         if ctx.block_program:
             operator = op.opcode[len("reduce.") :]
-            operand = _emit_value(op.operands[0], ctx)
+            raw_operand = op.operands[0]
+            operand = _emit_value(raw_operand, ctx)
+            operand_axes = _value_axes(raw_operand, ctx)
+            sched_meta = ctx.kernel.ssa.metadata.get("schedule", {})
 
-            if (
-                ctx.kernel.ssa.metadata.get("schedule", {})
-                .get("row_group", {})
-                .get("enabled", False)
+            if sched_meta.get("row_group", {}).get("enabled", False) or (
+                not sched_meta.get("block_reductions", {}).get("enabled", False)
+                and not ctx.target.c_style_syntax
             ):
-                operand_axes = _value_axes(op.operands[0], ctx)
                 mask = _reduction_input_mask(
-                    op.operands[0], _current_coords(operand_axes, ctx), ctx
+                    raw_operand, _current_coords(operand_axes, ctx), ctx
                 )
 
-                if mask is not None:
-                    identity = _reduction_identity(
-                        operator, op.results[0].type, ctx.target
-                    )
+                if mask is not None and mask != "True":
+                    res_type = op.results[0].type
+                    if res_type.dtype is None and not ctx.target.c_style_syntax:
+                        if operand.isidentifier():
+                            id_dtype = f"{operand}.dtype"
+                        elif (
+                            not raw_operand.startswith("%")
+                            and raw_operand in ctx.tensor_infos
+                            and ctx.tensor_infos[raw_operand].ndim > 0
+                        ):
+                            id_dtype = (
+                                f"tl.full((), 1, {raw_operand}.dtype.element_ty).dtype"
+                            )
+                        else:
+                            source_dt = _resolve_dtype(raw_operand, ctx)
+                            id_dtype = ctx.target.value_dtype(source_dt.sample)
+                        identity = ctx.target.reduction_identity(
+                            id_dtype, operator, "()"
+                        )
+                    else:
+                        identity = _reduction_identity(operator, res_type, ctx.target)
                     operand = ctx.target.where(mask, operand, identity)
 
             axis = int(op.attrs.get("axis", 0) or 0)
+            if axis < 0:
+                axis += len(operand_axes)
             expr = ctx.target.vector_reduce(operator, operand, axis)
             ctx.lines.append(ctx.target.local_decl(op.results[0].type, local, expr))
             ctx.memo[name] = local
@@ -2879,6 +3209,57 @@ def _context_hoist_signature(ctx: _EmitContext) -> tuple[Any, ...]:
     )
 
 
+def _substitute_guard_in_tensor_infos(
+    tensor_infos: Mapping[str, _TensorInfo],
+    replacements: Mapping[str, str],
+) -> dict[str, _TensorInfo]:
+    if not replacements:
+        return dict(tensor_infos)
+    updated: dict[str, _TensorInfo] = {}
+    for name, info in tensor_infos.items():
+        new_attrs = dict(info.attrs) if info.attrs is not None else None
+        if new_attrs is not None and "access_templates" in new_attrs:
+            new_tmpls = []
+            for tmpl in new_attrs.get("access_templates", ()):
+                t_copy = dict(tmpl)
+                if "shape" in t_copy:
+                    t_copy["shape"] = tuple(
+                        _replace_symbols(str(x), replacements)
+                        for x in t_copy["shape"]
+                    )
+                for k_field in ("linear_offset", "mask"):
+                    if t_copy.get(k_field):
+                        t_copy[k_field] = _replace_symbols(
+                            str(t_copy[k_field]), replacements
+                        )
+                if "offsets" in t_copy:
+                    t_copy["offsets"] = tuple(
+                        _replace_symbols(str(x), replacements)
+                        for x in t_copy["offsets"]
+                    )
+                new_tmpls.append(t_copy)
+            new_attrs["access_templates"] = tuple(new_tmpls)
+        updated[name] = replace(
+            info,
+            shape=tuple(_replace_symbols(str(x), replacements) for x in info.shape),
+            source_shape=tuple(
+                _replace_symbols(str(x), replacements) for x in info.source_shape
+            ),
+            view_linear_offset=(
+                _replace_symbols(info.view_linear_offset, replacements)
+                if info.view_linear_offset
+                else info.view_linear_offset
+            ),
+            view_mask=(
+                _replace_symbols(info.view_mask, replacements)
+                if info.view_mask
+                else info.view_mask
+            ),
+            attrs=new_attrs,
+        )
+    return updated
+
+
 def _try_emit_kronecker_delta_sum(
     op: ssa.Operation,
     operand: str,
@@ -2974,20 +3355,238 @@ def _try_emit_kronecker_delta_sum(
             if p_ctx_var.lines or p_ctx_zero.lines:
                 continue
 
-            try:
-                p_sym = sympy.Symbol(probe_var)
-                s_var = sympy.sympify(off_var_expr)
-                s_zero = sympy.sympify(off_zero_expr)
-                if p_sym in s_zero.free_symbols:
-                    continue
-                if sympy.simplify(s_var - s_zero - p_sym) != 0:
-                    continue
-            except Exception:  # noqa: BLE001
-                continue
-
+            period_v: int | None = None
+            period_guard_cond: str | None = None
+            period_guard_repls: dict[str, str] = {}
+            period_zero_expr: str = off_zero_expr
+            num_bags = 1
             idx_axes = _value_axes(idx_name, ctx)
             var_idx_coords = _broadcast_coords(var_eq_coords, eq_axes, idx_axes)
             zero_idx_coords = _broadcast_coords(zero_eq_coords, eq_axes, idx_axes)
+            try:
+                p_sym = sympy.Symbol(probe_var, integer=True)
+                s_var = _python_int_expr_to_sympy(off_var_expr, sympy)
+                s_zero = _python_int_expr_to_sympy(off_zero_expr, sympy)
+                if p_sym not in s_zero.free_symbols and (
+                    sympy.simplify(s_var - s_zero - p_sym) == 0
+                ):
+                    period_v = None
+                    num_bags = 1
+                else:
+                    upper_int = _static_integer(upper)
+                    if (
+                        upper_int is not None
+                        and upper_int >= 4
+                        and idx_name in ctx.tensor_infos
+                    ):
+                        idx_tmpl_cand = _access_template(
+                            ctx.tensor_infos[idx_name], _dtype_level(idx_name, ctx)
+                        )
+                        dep_dims_cand = [
+                            d
+                            for d, c_expr in enumerate(var_idx_coords)
+                            if probe_var in _symbols_in_text(c_expr)
+                        ]
+                        if (
+                            idx_tmpl_cand is not None
+                            and len(dep_dims_cand) == 1
+                            and var_idx_coords[dep_dims_cand[0]].strip() == probe_var
+                        ):
+                            v_s_cand = sympy.Symbol(
+                                f"value_{dep_dims_cand[0]}", integer=True
+                            )
+                            idx_lin_cand = _python_int_expr_to_sympy(
+                                str(idx_tmpl_cand.get("linear_offset", "")), sympy
+                            )
+                            for cand_v in _candidate_periodic_divisors(
+                                s_var, idx_lin_cand, v_s_cand, upper_int, sympy
+                            ):
+                                m_guard, z_sub = _match_periodic_offset_mod(
+                                    s_var,
+                                    p_sym,
+                                    cand_v,
+                                    sympy,
+                                    allowed_guards=ctx.parameter_names,
+                                )
+                                if m_guard is False:
+                                    continue
+                                cand_bags = upper_int // cand_v
+                                i_guard = _find_idx_periodic_guard(
+                                    (idx_tmpl_cand,),
+                                    v_s_cand,
+                                    cand_v,
+                                    cand_bags,
+                                    sympy,
+                                    allowed_guards=ctx.parameter_names,
+                                )
+                                if i_guard is False:
+                                    continue
+                                if m_guard is None or z_sub.is_Integer:
+                                    period_v = cand_v
+                                    num_bags = cand_bags
+                                    g_parts = []
+                                    g_repls: dict[str, str] = {}
+                                    if m_guard is not None:
+                                        g_parts.append(f"({m_guard} == {cand_v})")
+                                        g_repls[m_guard] = str(cand_v)
+                                    if i_guard is not None and i_guard != m_guard:
+                                        g_parts.append(f"({i_guard} == {cand_bags})")
+                                        g_repls[i_guard] = str(cand_bags)
+                                    period_guard_cond = (
+                                        " and ".join(g_parts) if g_parts else None
+                                    )
+                                    period_guard_repls = g_repls
+                                    period_zero_expr = (
+                                        str(int(z_sub))
+                                        if (z_sub is not None and z_sub.is_Integer)
+                                        else off_zero_expr
+                                    )
+                                    break
+                    if period_v is None:
+                        continue
+            except Exception:  # noqa: BLE001
+                continue
+
+            if period_v is not None and num_bags >= 2:
+                index_type = ssa.Type(kind="index", dtype="int64")
+                bool_type = ssa.Type(kind="scalar", dtype="bool")
+                term_axes = _value_axes(term_name, ctx)
+                gather_lines: list[str] = []
+                gather_ctx = (
+                    ctx.child(
+                        lines=gather_lines,
+                        memo=dict(ctx.memo),
+                        reduce_element_memo=dict(ctx.reduce_element_memo),
+                        tensor_infos=_substitute_guard_in_tensor_infos(
+                            ctx.tensor_infos, period_guard_repls
+                        ),
+                    )
+                    if period_guard_cond is not None
+                    else ctx
+                )
+                acc_cur = init
+                for bag_b in range(num_bags):
+                    b_base = bag_b * period_v
+                    b_op_coords = coords[:axis] + (str(b_base),) + coords[axis:]
+                    b_eq_coords = _broadcast_coords(b_op_coords, mul_axes, eq_axes)
+                    b_idx_coords = _broadcast_coords(b_eq_coords, eq_axes, idx_axes)
+                    raw_idx_b = _emit_element(idx_name, b_idx_coords, gather_ctx)
+                    idx_b_loc = _fresh_temp(gather_ctx, f"{local}_idx{bag_b}")
+                    gather_ctx.lines.append(
+                        ctx.target.local_decl(index_type, idx_b_loc, raw_idx_b)
+                    )
+                    idx_b_i64 = ctx.target.cast("int64", f"({idx_b_loc})")
+                    k_b_loc = _fresh_temp(gather_ctx, f"{local}_k{bag_b}")
+                    k_b_expr = (
+                        idx_b_i64
+                        if _is_zero_expr(period_zero_expr)
+                        else f"({idx_b_i64} - ({period_zero_expr}))"
+                    )
+                    gather_ctx.lines.append(
+                        ctx.target.local_decl(index_type, k_b_loc, k_b_expr)
+                    )
+                    ok_b_loc = _fresh_temp(gather_ctx, f"{local}_ok{bag_b}")
+                    ok_b_parts = [
+                        f"({idx_b_i64} == ({idx_b_loc}))",
+                        f"(({k_b_loc}) >= 0)",
+                        f"(({k_b_loc}) < {period_v})",
+                    ]
+                    if gather_ctx.mask_expr:
+                        ok_b_parts.insert(0, f"({gather_ctx.mask_expr})")
+                    gather_ctx.lines.append(
+                        ctx.target.local_decl(
+                            bool_type, ok_b_loc, " & ".join(ok_b_parts)
+                        )
+                    )
+                    vsafe_b_loc = _fresh_temp(gather_ctx, f"{local}_vsafe{bag_b}")
+                    v_hit_expr = (
+                        k_b_loc
+                        if b_base == 0
+                        else f"({b_base} + ({k_b_loc}))"
+                    )
+                    gather_ctx.lines.append(
+                        ctx.target.local_decl(
+                            index_type,
+                            vsafe_b_loc,
+                            ctx.target.where(
+                                ok_b_loc, v_hit_expr, ctx.target.literal(0)
+                            ),
+                        )
+                    )
+                    safe_op_b = coords[:axis] + (vsafe_b_loc,) + coords[axis:]
+                    safe_term_b = _broadcast_coords(
+                        safe_op_b, mul_axes, term_axes
+                    )
+                    hit_term_b = _emit_element(term_name, safe_term_b, gather_ctx)
+                    hit_mask_b = _reduction_input_mask(operand, safe_op_b, gather_ctx)
+                    cond_b = (
+                        f"({ok_b_loc}) & ({hit_mask_b})"
+                        if (hit_mask_b is not None and hit_mask_b != "True")
+                        else ok_b_loc
+                    )
+                    piece_b = ctx.target.where(
+                        cond_b,
+                        ctx.target.reduce_update_typed(
+                            "sum", init, hit_term_b, result_type.dtype
+                        ),
+                        init,
+                    )
+                    step_loc = (
+                        local
+                        if bag_b == num_bags - 1
+                        else _fresh_temp(gather_ctx, f"{local}_acc{bag_b}")
+                    )
+                    step_expr = (
+                        piece_b
+                        if bag_b == 0
+                        else ctx.target.reduce_update_typed(
+                            "sum", acc_cur, piece_b, result_type.dtype
+                        )
+                    )
+                    gather_ctx.lines.append(
+                        ctx.target.local_decl(result_type, step_loc, step_expr)
+                    )
+                    acc_cur = step_loc
+
+                if period_guard_cond is not None:
+                    ctx.lines.append(ctx.target.local_decl(result_type, local, init))
+                    ctx.lines.append(f"if {period_guard_cond}:")
+                    ctx.lines.extend(_indent_lines(gather_lines, ctx.target))
+                    fb_loop_var = f"{local}_i"
+                    fb_lines: list[str] = []
+                    fb_ctx = ctx.child(
+                        lines=fb_lines,
+                        memo=dict(ctx.memo),
+                        local_suffix=_nested_local_suffix(ctx, local),
+                        reduce_element_memo=dict(ctx.reduce_element_memo),
+                        serial_loop_ancestors=(
+                            *ctx.serial_loop_ancestors,
+                            (fb_loop_var, ctx),
+                        ),
+                    )
+                    fb_coords = coords[:axis] + (fb_loop_var,) + coords[axis:]
+                    fb_term = _emit_element(operand, fb_coords, fb_ctx)
+                    fb_mask = _reduction_input_mask(operand, fb_coords, fb_ctx)
+                    if fb_mask is not None and fb_mask != "True":
+                        fb_term = ctx.target.where(fb_mask, fb_term, init)
+                    fb_lines.append(
+                        _assign_scalar(
+                            ctx.target,
+                            local,
+                            ctx.target.reduce_update_typed(
+                                "sum", local, fb_term, result_type.dtype
+                            ),
+                            mutable=False,
+                        )
+                    )
+                    ctx.lines.append("else:")
+                    else_body = [
+                        ctx.target.loop_header(fb_loop_var, "0", upper, "1"),
+                        *_indent_lines(fb_lines, ctx.target),
+                    ]
+                    ctx.lines.extend(_indent_lines(else_body, ctx.target))
+
+                return ctx.target.reduction_result(local, op.results[0].type)
 
             idx_invariant = False
             if idx_name in ctx.tensor_infos:
@@ -4449,6 +5048,19 @@ def _tensor_value(name: str, ctx: _EmitContext) -> str:
 
     if ctx.reduce_axis == 0:
         return _load_tensor(name, ctx.reduce_index or "i", ctx)
+    if (
+        ctx.block_program
+        and ctx.target.vector_value_semantics
+        and not ctx.target.c_style_syntax
+    ):
+        t_axes = _value_axes(name, ctx)
+        t_coords = _current_coords(t_axes, ctx)
+        return _load_tensor(
+            name,
+            _linearized_index(t_coords, t_axes) if t_coords else ctx.index_expr,
+            ctx,
+            value_coords=t_coords,
+        )
     return _load_tensor(name, _default_tensor_index(name, ctx), ctx)
 
 
@@ -4664,8 +5276,13 @@ def _source_index_for_value(
 
     if split_index is not None:
         return _add_jagged_base_offset(split_index, template, replacements)
+    raw_offset = _replace_symbols(
+        str(template.get("linear_offset", view_index)), replacements
+    )
+    if not ctx.target.c_style_syntax:
+        raw_offset = _target_index_expr(ctx.target, raw_offset)
     return _add_jagged_base_offset(
-        _replace_symbols(str(template.get("linear_offset", view_index)), replacements),
+        raw_offset,
         template,
         replacements,
     )
@@ -5157,7 +5774,9 @@ def _coords_from_linear(
 
 def _target_index_expr(target: _Target, expr: str) -> str:
     rewritten = _rewrite_index_math(expr, c_style=target.c_style_syntax)
-    if not target.c_style_syntax and ("//" in rewritten or "%" in rewritten):
+    if not target.c_style_syntax and any(
+        tok in rewritten for tok in ("//", "%", "+", "-", "*")
+    ):
         rewritten = _simplify_python_index_expr(rewritten)
 
     return rewritten

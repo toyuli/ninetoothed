@@ -309,12 +309,21 @@ class TritonTarget(EmitterTarget):
 
         return self.cast_like(f"{function}({acc}, {term})", acc)
 
+    @staticmethod
+    def _pow2_axis(axis: str) -> str:
+        text = str(axis).strip()
+        if text.isdigit():
+            val = int(text)
+            if val > 0 and (val & (val - 1)) != 0:
+                return str(1 << (val - 1).bit_length())
+        return axis
+
     def block_coords(self, axes: tuple[str, ...]) -> tuple[str, ...]:
         if not axes:
             return ()
 
         if len(axes) == 1:
-            return (f"tl.arange(0, {axes[0]})",)
+            return (f"tl.arange(0, {self._pow2_axis(axes[0])})",)
 
         rank = len(axes)
         coords = []
@@ -322,11 +331,13 @@ class TritonTarget(EmitterTarget):
         for dim, axis in enumerate(axes):
             slices = ["None"] * rank
             slices[dim] = ":"
-            coords.append(f"tl.arange(0, {axis})[{', '.join(slices)}]")
+            coords.append(
+                f"tl.arange(0, {self._pow2_axis(axis)})[{', '.join(slices)}]"
+            )
         return tuple(coords)
 
     def block_shape(self, axes: tuple[str, ...]) -> str:
-        values = ", ".join(axes)
+        values = ", ".join(self._pow2_axis(axis) for axis in axes)
 
         if len(axes) == 1:
             values += ","
@@ -646,8 +657,6 @@ class TritonTarget(EmitterTarget):
                 and context.axes[0] in context.shape_params
             ):
                 block = f"max({block_size}, triton.next_power_of_2({context.axes[0]}))"
-            elif "triton_block_size" not in target_metadata:
-                block = "512"
             else:
                 block = str(block_size)
             offsets = f"{program_id} * BLOCK + tl.arange(0, BLOCK)"

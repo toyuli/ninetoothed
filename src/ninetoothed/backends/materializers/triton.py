@@ -132,6 +132,11 @@ def _ensure_c_compiler() -> None:
 
 
 def _materialize(compilation, *, _allow_row_companion: bool = True):
+    from ninetoothed.backends.materializers._triton_fast_ext import (
+        bind_fast_handle_launch,
+        get_triton_handle_class,
+        try_register_c_fast_plan,
+    )
     from ninetoothed.compiler.runtime import (
         Handle,
         _runtime_wrapper,
@@ -224,7 +229,8 @@ def _materialize(compilation, *, _allow_row_companion: bool = True):
             fast_direct_safe=True,
         )
 
-    handle = Handle(compilation, kernel, wrapped, source)
+    handle_cls = get_triton_handle_class(Handle)
+    handle = handle_cls(compilation, kernel, wrapped, source)
     handle._tuner = tuner
     handle._selected_tuning_candidate = candidates[0] if len(candidates) == 1 else None
 
@@ -244,9 +250,14 @@ def _materialize(compilation, *, _allow_row_companion: bool = True):
             fast_direct_safe=True,
         )
 
+    c_sink_box = getattr(handle._launch, "_ninetoothed_c_sink_box", None)
+    if c_sink_box is not None:
+        c_sink_box[0] = handle
+
     if _allow_row_companion:
         _maybe_attach_dynamic_row_vector_fast_path(compilation, handle)
 
+    bind_fast_handle_launch(handle, handle._launch)
     return handle
 
 
@@ -587,6 +598,8 @@ def _maybe_attach_dynamic_row_vector_fast_path(compilation, fallback_handle) -> 
             src = (
                 "def dual_launch(*args, **kwargs):\n"
                 "    if not kwargs:\n"
+                "        if _vec_force_box[0]:\n"
+                "            return _vec_launch(*args)\n"
                 "        mf = _vec_mono_box[0]\n"
                 "        if mf is not None:\n"
                 "            hit = mf(args)\n"
@@ -614,6 +627,9 @@ def _maybe_attach_dynamic_row_vector_fast_path(compilation, fallback_handle) -> 
             dual_launch._ninetoothed_invoke_prepared = (
                 fallback_launch._ninetoothed_invoke_prepared
             )
+        vec_c_sink = getattr(vec_launch, "_ninetoothed_c_sink_box", None)
+        if vec_c_sink is not None:
+            vec_c_sink[0] = fallback_handle
         fallback_handle._row_vector_companion = vec_handle
         fallback_handle._launch = dual_launch
     except Exception:  # noqa: BLE001
@@ -895,9 +911,13 @@ def _build_fast_triton_preprocessor(
             all_contig = True
             for pos in span_positions:
                 t = args[pos]
-                n_elem = t.numel()
-                if n_elem > 0 and t.is_contiguous():
-                    sizes.append(n_elem * t.element_size())
+                sh_p = t.shape
+                st_p = t.stride()
+                if sh_p and all(d > 0 for d in sh_p) and all(s >= 0 for s in st_p):
+                    span_elems = 1 + sum((d - 1) * s for d, s in zip(sh_p, st_p))
+                    sizes.append(span_elems * t.element_size())
+                elif len(sh_p) == 0:
+                    sizes.append(t.element_size())
                 else:
                     all_contig = False
                     break
@@ -1533,9 +1553,34 @@ def _register_or_chain_mono(
     args,
     guard_id_box,
     *,
+    force_box=None,
+    c_sink_handle=None,
     selected_candidate=None,
     handle=None,
 ):
+    from ninetoothed.backends.materializers._triton_fast_ext import (
+        try_register_c_fast_plan,
+    )
+
+    def _try_c_register(ck_sp):
+        if (
+            c_sink_handle is not None
+            and force_box is not None
+            and ck_sp is not None
+        ):
+            try_register_c_fast_plan(
+                c_sink_handle,
+                plan_tag=mono_key,
+                fast_spec=fast_spec,
+                ck_spec=ck_sp,
+                contig_bytes=contig_bytes,
+                sample_args=args,
+                guard_id_box=guard_id_box,
+                force_box=force_box,
+                is_strict_contiguous_fn=_is_strict_contiguous_layout,
+                selected_candidate=selected_candidate,
+            )
+
     head = mono_cache.get(mono_key)
     if head is False:
         return
@@ -1559,6 +1604,7 @@ def _register_or_chain_mono(
         mono_cache[mono_key] = compiled_mono if compiled_mono is not None else False
         if compiled_mono is not None:
             mono_box[0] = compiled_mono
+            _try_c_register(ck_spec)
         return
 
     # `head` already exists for `mono_key`. If `mono_box[0]` was a different shape's
@@ -1569,6 +1615,9 @@ def _register_or_chain_mono(
         if seed_fn is not None:
             seed_fn(args)
         mono_box[0] = head
+        ck_spec = _find_matching_ck_spec(root_ck_fn, args)
+        if ck_spec is not None:
+            _try_c_register(ck_spec)
         return
 
     tail = head
@@ -1592,6 +1641,7 @@ def _register_or_chain_mono(
             )
             if alt_mono is not None:
                 alt_box[0] = alt_mono
+                _try_c_register(ck_spec)
             return
         tail = alt_box[0]
         depth += 1
@@ -1657,7 +1707,52 @@ def _single_triton_runtime_launch(
     _guard_id_box = [0]
     _mono_box = [None]
     _force_box = [False]
+    _c_sink_box = [None]
+    _c_reg_ids = set()
     _mono_cache = {}
+
+    def _mark_c_reg_id(pid: int) -> None:
+        if len(_c_reg_ids) > 64:
+            _c_reg_ids.clear()
+        _c_reg_ids.add(pid)
+
+    def _maybe_c_register_prepared(prepared, args, kwargs):
+        sink = _c_sink_box[0]
+        pid = id(prepared)
+        if (
+            sink is None
+            or kwargs
+            or not use_fast_direct
+            or fast_spec is None
+            or prepared.cache_token is None
+            or pid in _c_reg_ids
+        ):
+            return
+        inv = prepared.invocation_plan
+        if inv is None or getattr(inv, "requires_values", True) is not False:
+            _mark_c_reg_id(pid)
+            return
+        ck_sp = _find_matching_ck_spec(getattr(inv, "call", None), args)
+        if ck_sp is None:
+            return
+        _mark_c_reg_id(pid)
+        raw_res = fast_raw(args, kwargs)
+        if raw_res is not None:
+            from ninetoothed.backends.materializers._triton_fast_ext import (
+                try_register_c_fast_plan,
+            )
+
+            try_register_c_fast_plan(
+                sink,
+                plan_tag=raw_res[2],
+                fast_spec=fast_spec,
+                ck_spec=ck_sp,
+                contig_bytes=raw_res[3],
+                sample_args=args,
+                guard_id_box=_guard_id_box,
+                force_box=_force_box,
+                is_strict_contiguous_fn=_is_strict_contiguous_layout,
+            )
 
     def _sync_guard_id():
         if last_unprepared_refs:
@@ -1675,6 +1770,7 @@ def _single_triton_runtime_launch(
 
         if cached is not None and cached.cache_token is token:
             prepared_calls.pop(identity, None)
+            _c_reg_ids.discard(id(cached))
 
         if active is not None and active.cache_token is token:
             active = None
@@ -1779,11 +1875,13 @@ def _single_triton_runtime_launch(
                         call_key=call_key,
                     )
                 ):
-                    return active_snapshot.invoker(
+                    res = active_snapshot.invoker(
                         active_snapshot,
                         args,
                         kwargs,
                     )
+                    _maybe_c_register_prepared(active_snapshot, args, kwargs)
+                    return res
 
                 cached = prepared_calls.pop(identity, None)
 
@@ -1797,7 +1895,9 @@ def _single_triton_runtime_launch(
                         prepared_calls[identity] = cached
                         activate(identity, cached)
 
-                        return cached.invoker(cached, args, kwargs)
+                        res = cached.invoker(cached, args, kwargs)
+                        _maybe_c_register_prepared(cached, args, kwargs)
+                        return res
                     _sync_guard_id()
 
         if (
@@ -1835,6 +1935,8 @@ def _single_triton_runtime_launch(
                                     raw_res[3],
                                     args,
                                     _guard_id_box,
+                                    force_box=_force_box,
+                                    c_sink_handle=_c_sink_box[0],
                                 )
                             return hit
             else:
@@ -1924,6 +2026,7 @@ def _single_triton_runtime_launch(
     verified._ninetoothed_invoke_prepared = launch._ninetoothed_invoke_prepared
     verified._ninetoothed_mono_box = _mono_box
     verified._ninetoothed_force_prepare_box = _force_box
+    verified._ninetoothed_c_sink_box = _c_sink_box
 
     return verified
 
@@ -2781,7 +2884,56 @@ def _tuned_runtime_launch(
     _guard_id_box = [0]
     _mono_box = [None]
     _force_box = [False]
+    _c_sink_box = [None]
+    _c_reg_ids = set()
     _mono_cache = {}
+
+    def _mark_c_reg_id(pid: int) -> None:
+        if len(_c_reg_ids) > 64:
+            _c_reg_ids.clear()
+        _c_reg_ids.add(pid)
+
+    def _maybe_c_register_tuned_entry(entry, args, kwargs):
+        sink = _c_sink_box[0]
+        if (
+            sink is None
+            or kwargs
+            or not use_fast_direct
+            or fast_spec is None
+        ):
+            return
+        sel_key, selected_fn, prepared = entry
+        if sel_key[1]:
+            return
+        pid = id(prepared)
+        if prepared.cache_token is None or pid in _c_reg_ids:
+            return
+        inv = prepared.invocation_plan
+        if inv is None or getattr(inv, "requires_values", True) is not False:
+            _mark_c_reg_id(pid)
+            return
+        ck_sp = _find_matching_ck_spec(getattr(inv, "call", None), args)
+        if ck_sp is None:
+            return
+        _mark_c_reg_id(pid)
+        raw_res = fast_raw(args, kwargs)
+        if raw_res is not None:
+            from ninetoothed.backends.materializers._triton_fast_ext import (
+                try_register_c_fast_plan,
+            )
+
+            try_register_c_fast_plan(
+                sink,
+                plan_tag=(selected_fn, raw_res[2]),
+                fast_spec=fast_spec,
+                ck_spec=ck_sp,
+                contig_bytes=raw_res[3],
+                sample_args=args,
+                guard_id_box=_guard_id_box,
+                force_box=_force_box,
+                is_strict_contiguous_fn=_is_strict_contiguous_layout,
+                selected_candidate=candidates_by_launch.get(selected_fn),
+            )
 
     def _sync_guard_id():
         if last_unprepared_refs:
@@ -2799,6 +2951,7 @@ def _tuned_runtime_launch(
 
         if cached is not None and cached[2].cache_token is token:
             prepared_calls.pop(identity, None)
+            _c_reg_ids.discard(id(cached[2]))
 
         if active is not None and active[2].cache_token is token:
             active = None
@@ -2887,11 +3040,13 @@ def _tuned_runtime_launch(
                         identity_verified=True,
                     )
                 ):
-                    return active_snapshot[1]._ninetoothed_invoke_prepared(
+                    res = active_snapshot[1]._ninetoothed_invoke_prepared(
                         active_snapshot[2],
                         args,
                         kwargs,
                     )
+                    _maybe_c_register_tuned_entry(active_snapshot, args, kwargs)
+                    return res
 
                 cached = prepared_calls.pop(identity, None)
 
@@ -2904,9 +3059,11 @@ def _tuned_runtime_launch(
                         prepared_calls[identity] = cached
                         activate(identity, cached)
 
-                        return cached[1]._ninetoothed_invoke_prepared(
+                        res = cached[1]._ninetoothed_invoke_prepared(
                             cached[2], args, kwargs
                         )
+                        _maybe_c_register_tuned_entry(cached, args, kwargs)
+                        return res
                     _sync_guard_id()
 
         if (
@@ -2964,6 +3121,8 @@ def _tuned_runtime_launch(
                                         raw_res[3],
                                         args,
                                         _guard_id_box,
+                                        force_box=_force_box,
+                                        c_sink_handle=_c_sink_box[0],
                                         selected_candidate=sel_cand_meta,
                                         handle=handle,
                                     )
@@ -3135,6 +3294,7 @@ def _tuned_runtime_launch(
 
     launch._ninetoothed_mono_box = _mono_box
     launch._ninetoothed_force_prepare_box = _force_box
+    launch._ninetoothed_c_sink_box = _c_sink_box
 
     return launch
 

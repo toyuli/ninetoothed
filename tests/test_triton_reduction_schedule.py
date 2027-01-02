@@ -547,11 +547,25 @@ def test_multirow_tiled_row_vector_simplifies_divmod_and_prunes_padding_meta():
     def application(x, out):
         out = ntl.sum(x, axis=-1) / x.shape[-1]  # noqa: F841
 
-    compilation = DEFAULT_COMPILER.compile(
+    # Narrow reduction extent (<= 32) packs multiple rows per CTA in 2D register tiles
+    narrow_comp = DEFAULT_COMPILER.compile(
         CompileRequest(
             arrangement=arrangement_1d_outer,
             application=application,
             tensors=(Tensor(shape=(128, 4)), Tensor(shape=(128,))),
+            backend="triton",
+        )
+    )
+    narrow_src = narrow_comp.artifact.primary_source
+    assert "[:, None]" in narrow_src and "[None, :]" in narrow_src
+    assert len(narrow_comp.launch_plan.tuning_candidates) == 8
+
+    # Wider single-warp row-vector extent (64 > 32) prunes unused outer padding meta
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement_1d_outer,
+            application=application,
+            tensors=(Tensor(shape=(128, 64)), Tensor(shape=(128,))),
             backend="triton",
         )
     )
@@ -565,7 +579,7 @@ def test_multirow_tiled_row_vector_simplifies_divmod_and_prunes_padding_meta():
     # 2D outer tile grid keeps all block-height tuning candidates
     def arrangement_2d_outer(x, out):
         blk = block_size(lower_bound=32, upper_bound=128)
-        x_arr = x.tile((blk, 4))
+        x_arr = x.tile((blk, 64))
         out_arr = out.tile((blk, 1))
         out_arr.dtype = out_arr.dtype.squeeze(1)
         return x_arr, out_arr

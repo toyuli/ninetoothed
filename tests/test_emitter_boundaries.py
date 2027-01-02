@@ -128,3 +128,97 @@ def test_kronecker_delta_sum_collapses_linear_offset_scan():
     ).primary_source
     assert "for " not in src
     assert "_ksafe_" in src and "tl.where(" in src
+
+
+def test_broadcast_safe_nd_index_mask_simplification_and_periodic_kronecker():
+    import ninetoothed.language as ntl
+    from ninetoothed import Tensor
+    from ninetoothed.backends.emitters.expressions import (
+        simplify_python_index_expr,
+        simplify_python_mask_expr,
+    )
+    from ninetoothed.compiler import lower as lower_application
+
+    # Associative constant folding
+    assert simplify_python_index_expr("(weight_size_0 + 1 - 1) * s0") == "weight_size_0 * s0"
+
+    # 2D quotient-remainder simplification preserving (BM, BN) shape
+    expr_2d = (
+        "(((tl.arange(0, ninetoothed_meta_prefix_BM)[:, None] * ninetoothed_meta_prefix_BN "
+        "+ tl.arange(0, ninetoothed_meta_prefix_BN)[None, :]) // ninetoothed_meta_prefix_BN) * s0 "
+        "+ ((tl.arange(0, ninetoothed_meta_prefix_BM)[:, None] * ninetoothed_meta_prefix_BN "
+        "+ tl.arange(0, ninetoothed_meta_prefix_BN)[None, :]) % ninetoothed_meta_prefix_BN) * s1)"
+    )
+    assert simplify_python_index_expr(expr_2d) == (
+        "tl.arange(0, ninetoothed_meta_prefix_BM)[:, None] * s0 "
+        "+ tl.arange(0, ninetoothed_meta_prefix_BN)[None, :] * s1"
+    )
+
+    # Broadcast-only 2D expression must preserve rank/axes (never collapse to (BM, 1))
+    bcast_only = (
+        "((tl.arange(0, ninetoothed_meta_prefix_BM)[:, None] * ninetoothed_meta_prefix_BN "
+        "+ tl.arange(0, ninetoothed_meta_prefix_BN)[None, :]) // ninetoothed_meta_prefix_BN) * s0"
+    )
+    assert simplify_python_index_expr(bcast_only) == bcast_only
+
+    # Flattened N-D mask tautologies collapse to primary upper bound
+    flat_mask = (
+        "(offsets < x_size_0 * x_size_1 * x_size_2) "
+        "& (offsets // (x_size_1 * x_size_2) < x_size_0) "
+        "& (offsets // (x_size_1 * x_size_2) >= 0) "
+        "& (offsets % (x_size_1 * x_size_2) // x_size_2 < x_size_1) "
+        "& (offsets % (x_size_1 * x_size_2) % x_size_2 < x_size_2)"
+    )
+    assert simplify_python_mask_expr(flat_mask) == "offsets < x_size_0 * x_size_1 * x_size_2"
+
+    # Periodic multi-segment Kronecker-delta gather eliminates full scan loop
+    v_tok = Tensor(0, constexpr=True, value=23, name="vocab")
+    d_tok = Tensor(0, constexpr=True, value=7, name="dim")
+    b_tok = Tensor(0, constexpr=True, value=3, name="bag")
+
+    def _p_arr(index, weight, out, vocab, dim, bag):
+        idx_a = (
+            index[:, None, :, None]
+            .expand((-1, dim.value, -1, vocab.value))
+            .flatten(start_dim=2)
+            .flatten(end_dim=2)
+        )
+        w_a = (
+            weight.permute((1, 0))[None, :, None, :]
+            .expand((index.shape[0], -1, bag.value, -1))
+            .flatten(start_dim=2)
+            .flatten(end_dim=2)
+        )
+        return (
+            idx_a.tile((1, bag.value * vocab.value)),
+            w_a.tile((1, bag.value * vocab.value)),
+            out.flatten().tile((1,)),
+            vocab,
+            dim,
+            bag,
+        )
+
+    def _p_app(index, weight, out, vocab, dim, bag):
+        out = ntl.sum(weight * (index == weight.offsets(0)), axis=1)  # noqa: F841
+
+    # Dynamic-weight periodic Kronecker-delta emits guarded O(B) gather + exact fallback
+    p_src = lower_application(
+        _p_arr,
+        _p_app,
+        (Tensor(2), Tensor(2), Tensor(2), v_tok, d_tok, b_tok),
+        backend="triton",
+        max_num_configs=1,
+    ).primary_source
+    assert "+ 1 - 1" not in p_src
+    assert "_vsafe2_" in p_src and "== 23)" in p_src
+
+    # Static-weight & static-bag periodic Kronecker-delta emits unconditional loop-free O(B) gather
+    p_static_src = lower_application(
+        _p_arr,
+        _p_app,
+        (Tensor(shape=(4, 3)), Tensor(shape=(23, 7)), Tensor(shape=(4, 7)), v_tok, d_tok, b_tok),
+        backend="triton",
+        max_num_configs=1,
+    ).primary_source
+    assert "for " not in p_static_src
+    assert "_vsafe2_" in p_static_src

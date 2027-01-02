@@ -49,6 +49,14 @@ class AutoTuner:
         self._candidate_timings = {key: {} for key in self._key_ids}
 
         self._best_func = {}
+        for arg_key, cached in self._selection_timings.items():
+            if (
+                isinstance(cached, (list, tuple))
+                and len(cached) == len(self._funcs)
+                and not all(math.isinf(timing) for timing in cached)
+            ):
+                best_timing = min(cached)
+                self._best_func[arg_key] = self._funcs[cached.index(best_timing)]
 
     def peek_best(self, arg_key):
         """Return the already-selected candidate for ``arg_key`` without launching."""

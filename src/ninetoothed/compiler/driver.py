@@ -19,7 +19,7 @@ from ninetoothed.ir.module import (
     validate_identifier,
     verify_module,
 )
-from ninetoothed.naming import remove_prefixes
+from ninetoothed.naming import is_meta, remove_prefixes
 from ninetoothed.targets import (
     TargetContext,
     resolve_target_context,
@@ -94,6 +94,78 @@ class Compilation:
         return self.launch_plan.abi
 
 
+_LIVE_PLATFORM_CACHE: dict[str, str | None] = {}
+
+
+def _probe_live_accelerator_platform() -> str | None:
+    if "probed" in _LIVE_PLATFORM_CACHE:
+        return _LIVE_PLATFORM_CACHE["probed"]
+
+    detected: str | None = None
+    try:
+        import sys as _sys
+
+        torch_mod = _sys.modules.get("torch")
+        if torch_mod is None:
+            import torch as torch_mod  # type: ignore[no-redef]
+
+        musa_mod = getattr(torch_mod, "musa", None)
+        npu_mod = getattr(torch_mod, "npu", None)
+        mlu_mod = getattr(torch_mod, "mlu", None)
+        cuda_mod = getattr(torch_mod, "cuda", None)
+
+        if musa_mod is not None and callable(getattr(musa_mod, "is_available", None)) and musa_mod.is_available():
+            detected = "moore-threads-mtt-s5000"
+        elif npu_mod is not None and callable(getattr(npu_mod, "is_available", None)) and npu_mod.is_available():
+            npu_name = str(npu_mod.get_device_name(0)).lower()
+            if "910b4" in npu_name:
+                detected = "ascend-910b4"
+            elif "910b3" in npu_name:
+                detected = "ascend-910b3"
+            elif "910b" in npu_name:
+                detected = "ascend-910b2c"
+        elif mlu_mod is not None and callable(getattr(mlu_mod, "is_available", None)) and mlu_mod.is_available():
+            mlu_name = str(mlu_mod.get_device_name(0)).lower()
+            if "590" in mlu_name:
+                detected = "cambricon-mlu590"
+        elif cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+            ver = str(getattr(torch_mod, "__version__", "")).lower()
+            dev_name = str(cuda_mod.get_device_name(0)).lower()
+            gcn_arch = ""
+            try:
+                props = cuda_mod.get_device_properties(0)
+                gcn_arch = str(getattr(props, "gcnArchName", "")).lower()
+            except Exception:  # noqa: BLE001
+                pass
+
+            if (
+                "metax" in ver
+                or "mars" in ver
+                or "metax" in dev_name
+                or "c550" in dev_name
+                or "c500" in dev_name
+                or "mars x203" in dev_name
+                or Path("/opt/hpcc").exists()
+                or Path("/opt/maca").exists()
+            ):
+                detected = "metax-c550"
+            elif "bi-v150" in dev_name or "bi_v150" in dev_name or ("iluvatar" in dev_name and "150" in dev_name):
+                detected = "iluvatar-bi-v150"
+            elif "tg-v200" in dev_name or "tg_v200" in dev_name or "mr-v100" in dev_name:
+                detected = "iluvatar-tg-v200"
+            elif "bw1000" in dev_name or "hygon" in dev_name or "gfx936" in gcn_arch:
+                detected = "hygon-bw1000"
+            elif "h100" in dev_name:
+                detected = "nvidia-h100"
+            elif "a100" in dev_name:
+                detected = "nvidia-a100"
+    except Exception:  # noqa: BLE001
+        detected = None
+
+    _LIVE_PLATFORM_CACHE["probed"] = detected
+    return detected
+
+
 class Compiler:
     """Facade for pure SSA compilation and optional runtime materialization."""
 
@@ -119,6 +191,23 @@ class Compiler:
         return freeze_application(request)
 
     def materialize(self, request, *, output_dir=None, mode="jit"):
+        if (
+            mode == "jit"
+            and isinstance(request, CompileRequest)
+            and request.platform is None
+            and request.compute_arch is None
+            and not os.environ.get("NINETOOTHED_PLATFORM")
+            and not os.environ.get("NINETOOTHED_COMPUTE_ARCH")
+        ):
+            detected = _probe_live_accelerator_platform()
+            if detected is not None:
+                try:
+                    resolve_compile_target(request.backend, platform=detected)
+                except Exception:  # noqa: BLE001
+                    detected = None
+                if detected is not None:
+                    request = replace(request, platform=detected)
+
         compilation = (
             request if isinstance(request, Compilation) else self.compile(request)
         )
@@ -820,10 +909,23 @@ def _triton_tuning_candidates(
     )
     padding_only_meta: frozenset[str] = frozenset()
     reduction = schedule.get("reduction", {})
+    p_shape_red = (
+        tuple(str(x) for x in reduction.get("parallel_shape", ()))
+        if isinstance(reduction, Mapping)
+        else ()
+    )
+    ext_str_red = str(reduction.get("extent", "")).strip() if isinstance(reduction, Mapping) else ""
+    is_multirow_meta_tile = (
+        len(p_shape_red) == 1
+        and is_meta(p_shape_red[0])
+        and ext_str_red.isdigit()
+        and 1 <= int(ext_str_red) <= 9
+    )
     if (
         schedule.get("granularity") == "parallel-reduction"
         and isinstance(reduction, Mapping)
         and reduction.get("mode") == "row-vector"
+        and not is_multirow_meta_tile
         and sum(str(ax).strip() != "1" for ax in reduction.get("program_shape", ()))
         <= 1
         and not schedule.get("row_group", {}).get("enabled")

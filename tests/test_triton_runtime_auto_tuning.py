@@ -2017,3 +2017,119 @@ def test_triton_v36_hookchain_and_monomorphic_launcher_promotion(tmp_path, monke
     assert launch(shared[:32], shared[4:36]) is not None
     assert fallback_runs
     assert handle._selected_tuning_candidate == candidates[0]
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_triton_fast_handle_vectorcall_pic_and_periodic_gather_runtime(device, monkeypatch):
+    import sys
+    import ninetoothed.language as ntl
+
+    handle = ninetoothed.make(
+        _arrangement,
+        _application,
+        tuple(Tensor(1, dtype=ninetoothed.float32) for _ in range(3)),
+        backend="triton",
+        kernel_name=f"fast_handle_pic_{uuid.uuid4().hex}",
+    )
+    assert isinstance(handle, runtime.Handle)
+    fast_cls = type(handle)
+
+    # Multi-shape disposable & persistent buffer dispatch
+    for n in (129, 512, 129):
+        a = torch.randn(n, device=device, dtype=torch.float32)
+        b = torch.randn(n, device=device, dtype=torch.float32)
+        for _ in range(4):
+            fresh = torch.empty_like(a)
+            assert handle(a, b, fresh) is fresh
+            assert torch.allclose(fresh, a + b)
+        p_out = torch.empty_like(a)
+        for _ in range(4):
+            assert handle(a, b, p_out) is p_out
+            assert torch.allclose(p_out, a + b)
+
+    # Monkeypatching handle._launch falls back cleanly
+    intercepted = []
+    orig_launch = handle._launch
+    monkeypatch.setattr(
+        handle,
+        "_launch",
+        lambda *args, **kwargs: (intercepted.append(len(args)), orig_launch(*args, **kwargs))[1],
+    )
+    a_m = torch.randn(129, device=device, dtype=torch.float32)
+    b_m = torch.randn(129, device=device, dtype=torch.float32)
+    o_m = torch.empty_like(a_m)
+    assert handle(a_m, b_m, o_m) is o_m
+    assert intercepted == [3]
+    monkeypatch.setattr(handle, "_launch", orig_launch)
+
+    # Periodic multi-gather runtime correctness (including negative & out-of-range indices)
+    v_tok = Tensor(0, constexpr=True, value=19, name="vocab")
+    d_tok = Tensor(0, constexpr=True, value=5, name="dim")
+    b_tok = Tensor(0, constexpr=True, value=3, name="bag")
+
+    def _p_arr(index, weight, out, vocab, dim, bag):
+        idx_a = (
+            index[:, None, :, None]
+            .expand((-1, dim.value, -1, vocab.value))
+            .flatten(start_dim=2)
+            .flatten(end_dim=2)
+        )
+        w_a = (
+            weight.permute((1, 0))[None, :, None, :]
+            .expand((index.shape[0], -1, bag.value, -1))
+            .flatten(start_dim=2)
+            .flatten(end_dim=2)
+        )
+        return (
+            idx_a.tile((1, bag.value * vocab.value)),
+            w_a.tile((1, bag.value * vocab.value)),
+            out.flatten().tile((1,)),
+            vocab,
+            dim,
+            bag,
+        )
+
+    def _p_app(index, weight, out, vocab, dim, bag):
+        out = ntl.sum(weight * (index == weight.offsets(0)), axis=1)  # noqa: F841
+
+    p_handle = ninetoothed.make(
+        _p_arr,
+        _p_app,
+        (Tensor(2), Tensor(2), Tensor(2), v_tok, d_tok, b_tok),
+        backend="triton",
+        kernel_name=f"periodic_gather_{uuid.uuid4().hex}",
+        max_num_configs=1,
+    )
+    weight = torch.randn(19, 5, device=device, dtype=torch.float32)
+    index = torch.tensor(
+        [[0, 7, 18], [-2, 5, 19], [3, 3, 11], [99, -1, 0]],
+        device=device,
+        dtype=torch.int64,
+    )
+    out_p = torch.empty((4, 5), device=device, dtype=torch.float32)
+    p_handle(index, weight, out_p, 19, 5, 3)
+    expected = torch.zeros_like(out_p)
+    for row_i, bag_vals in enumerate(index.tolist()):
+        for idx_v in bag_vals:
+            if 0 <= idx_v < 19:
+                expected[row_i] += weight[idx_v]
+    assert torch.allclose(out_p, expected, rtol=1e-5, atol=1e-5)
+
+    # Heap-type refcount & GC leak verification
+    del handle, p_handle
+    gc.collect()
+    rc0 = sys.getrefcount(fast_cls)
+    for _ in range(8):
+        tmp_h = ninetoothed.make(
+            _arrangement,
+            _application,
+            tuple(Tensor(1, dtype=ninetoothed.float32) for _ in range(3)),
+            backend="triton",
+            max_num_configs=1,
+            kernel_name="fast_handle_gc_reuse",
+        )
+        tmp_o = torch.empty_like(a_m)
+        tmp_h(a_m, b_m, tmp_o)
+        del tmp_h, tmp_o
+    gc.collect()
+    assert sys.getrefcount(fast_cls) == rc0

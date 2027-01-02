@@ -22,6 +22,7 @@ from ninetoothed.compiler.passes import (
     ScheduleCandidate,
 )
 from ninetoothed.ir import Kernel
+from ninetoothed.naming import is_meta
 
 if TYPE_CHECKING:
     from ninetoothed.compiler.passes import Registry
@@ -195,6 +196,16 @@ class TritonOptimizeSchedule(OptimizeSchedule):
             reduction = schedule.get("reduction", {})
 
             if reduction.get("mode") == "row-vector":
+                p_shape = tuple(str(x) for x in reduction.get("parallel_shape", ()))
+                ext_val = _static_int(reduction.get("extent"))
+                if (
+                    len(p_shape) == 1
+                    and is_meta(p_shape[0])
+                    and ext_val is not None
+                    and ext_val <= 9
+                ):
+                    return {"schedule": {"num_warps": (4, 8), "num_stages": 1}}
+
                 tiny_warps = _tiny_row_warps(reduction.get("extent"))
 
                 if tiny_warps is not None:
