@@ -586,7 +586,6 @@ def create_default_platform_registry() -> PlatformRegistry:
                 "compiler_options": {
                     "triton": {
                         "max_num_configs": 8,
-                        "num_stages": (1, 2),
                     }
                 }
             },

@@ -593,3 +593,157 @@ def test_multirow_tiled_row_vector_simplifies_divmod_and_prunes_padding_meta():
         )
     )
     assert len(comp_2d.launch_plan.tuning_candidates) == 3
+
+
+def test_loop_bound_and_linear_offset_mask_simplification():
+    from ninetoothed.backends.emitters.expressions import simplify_python_mask_expr
+
+    # Padded box dominance over Z: (E - 2 >= 0) implies (E >= 0); (E - 2 < H) implies (E < H + 4)
+    padded_mask = "(row_k - 2 >= 0) & (row_k >= 0) & (row_k - 2 < img_size_0) & (row_k < img_size_0 + 4)"
+    simplified = simplify_python_mask_expr(padded_mask)
+    assert simplified == "(row_k - 2 >= 0) & (row_k - 2 < img_size_0)"
+
+    # Loop upper-bound seeding eliminates (iv < bound), (iv >= 0), and modular decomposition clauses
+    k_mask = (
+        "(v_loop_i < (w_size_1 * w_size_2 + 15) // 16) "
+        "& (v_loop_i >= 0) "
+        "& (v_loop_i * 16 + tl.arange(0, 16)[:, None] >= 0) "
+        "& (v_loop_i * 16 + tl.arange(0, 16)[:, None] < w_size_1 * w_size_2) "
+        "& ((v_loop_i * 16 + tl.arange(0, 16)[:, None]) // w_size_2 < w_size_1) "
+        "& ((v_loop_i * 16 + tl.arange(0, 16)[:, None]) % w_size_2 < w_size_2)"
+    )
+    simp_k = simplify_python_mask_expr(
+        k_mask,
+        nonneg_symbols=frozenset({"v_loop_i"}),
+        upper_bounds=(("v_loop_i", "(w_size_1 * w_size_2 + 15) // 16"),),
+    )
+    assert simp_k == "v_loop_i * 16 + tl.arange(0, 16)[:, None] < w_size_1 * w_size_2"
+
+
+def test_multi_read_triton_input_load_cse():
+    def arrangement(a, b, out):
+        return a, b, out
+
+    def application(a, b, out):
+        out = ntl.where(a > 0.0, a, ntl.exp(a) - 1.0) * b
+
+    comp = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=(Tensor(1), Tensor(1), Tensor(1)),
+            backend="triton",
+        )
+    )
+    src = comp.artifact.primary_source
+    # `a` is read 3 times per branch (contiguous + generic = 2 loads total, not 6); `b` is read once per branch.
+    assert src.count("nt_ld_a_") >= 6
+    assert src.count("tl.load(a +") == 2
+    assert "nt_ld_b_" not in src
+
+
+def test_cross_platform_isolation_and_live_probe(monkeypatch):
+    from types import SimpleNamespace
+    import ninetoothed.compiler.driver as driver_mod
+
+    def dot_arr(a, b, out):
+        out_arr = out.tile((32, 32))
+        a_arr = a.tile((32, 16)).tile((1, -1)).expand((-1, out_arr.shape[1]))
+        a_arr.dtype = a_arr.dtype.squeeze(0)
+        b_arr = b.tile((16, 32)).tile((-1, 1)).expand((out_arr.shape[0], -1))
+        b_arr.dtype = b_arr.dtype.squeeze(1)
+        return a_arr, b_arr, out_arr
+
+    def dot_app(a, b, out):
+        acc = ntl.zeros(out.shape, dtype=ntl.float32)
+        for k in range(a.shape[0]):
+            acc += ntl.dot(a[k], b[k])
+        out = acc
+
+    # 1. MetaX C550 keeps num_stages=3 pipelining on single-config blocked-linalg
+    c550_dot = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=dot_arr,
+            application=dot_app,
+            tensors=(
+                Tensor(2, dtype="float16"),
+                Tensor(2, dtype="float16"),
+                Tensor(2, dtype="float32"),
+            ),
+            backend="triton",
+            platform="metax-c550",
+            max_num_configs=1,
+        )
+    )
+    assert c550_dot.launch_plan.tuning_candidates[0]["num_stages"] == 3
+
+    # 2. Iluvatar MR-V100 maps to iluvatar-bi-v150 (no FP32->FP16 dot coercion), while TG-V200 maps to iluvatar-tg-v200
+    for dev_str, expected_plat in (
+        ("Iluvatar MR-V100", "iluvatar-bi-v150"),
+        ("Iluvatar BI-V150", "iluvatar-bi-v150"),
+        ("Iluvatar TG-V200", "iluvatar-tg-v200"),
+        ("Mars X203", "metax-c550"),
+        ("NVIDIA A100-SXM4-80GB", "nvidia-a100"),
+        ("NVIDIA H100 80GB HBM3", "nvidia-h100"),
+        ("NVIDIA GeForce RTX 4090", None),
+    ):
+        driver_mod._LIVE_PLATFORM_CACHE.clear()
+        fake_cuda = SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda _idx, s=dev_str: s,
+            get_device_properties=lambda _idx: SimpleNamespace(gcnArchName=""),
+        )
+        fake_torch = SimpleNamespace(
+            __version__="2.4.0",
+            cuda=fake_cuda,
+            musa=None,
+            npu=None,
+            mlu=None,
+        )
+        monkeypatch.setitem(__import__("sys").modules, "torch", fake_torch)
+        monkeypatch.setattr(driver_mod, "Path", lambda _p: SimpleNamespace(exists=lambda: False))
+        assert driver_mod._probe_live_accelerator_platform() == expected_plat
+    driver_mod._LIVE_PLATFORM_CACHE.clear()
+
+    bi_dot = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=dot_arr,
+            application=dot_app,
+            tensors=(
+                Tensor(2, dtype="float32"),
+                Tensor(2, dtype="float32"),
+                Tensor(2, dtype="float32"),
+            ),
+            backend="triton",
+            platform="iluvatar-bi-v150",
+            max_num_configs=1,
+        )
+    )
+    assert ".to(tl.float16)" not in bi_dot.artifact.primary_source
+
+    # 3. Fixed-grid untiled 1D keeps BLOCK=512 across NVIDIA / Iluvatar / Moore Threads / MetaX / Hygon
+    def plain_arr(x, out):
+        return x, out
+
+    def plain_app(x, out):
+        out = x + 1.0
+
+    for plat in (
+        "generic",
+        "nvidia-a100",
+        "iluvatar-bi-v150",
+        "moore-threads-mtt-s5000",
+        "metax-c550",
+        "hygon-bw1000",
+    ):
+        plain_comp = DEFAULT_COMPILER.compile(
+            CompileRequest(
+                arrangement=plain_arr,
+                application=plain_app,
+                tensors=(Tensor(1), Tensor(1)),
+                backend="triton",
+                platform=plat,
+            )
+        )
+        assert "block = 512" in plain_comp.artifact.primary_source
+

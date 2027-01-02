@@ -88,6 +88,9 @@ class EmitContext:
     scheduled_reductions: frozenset[str] = frozenset()
     reduction_schedule: Mapping[str, Any] | None = None
     written_tensors: frozenset[str] = frozenset()
+    multi_read_inputs: frozenset[str] = frozenset()
+    nonneg_symbols: frozenset[str] = frozenset()
+    loop_upper_bounds: tuple[tuple[str, str], ...] = ()
     tensor_buffers: Mapping[str, tuple[str, tuple[str, ...]]] = field(
         default_factory=dict
     )
@@ -158,6 +161,9 @@ class EmitContext:
             "scheduled_reductions": self.scheduled_reductions,
             "reduction_schedule": self.reduction_schedule,
             "written_tensors": self.written_tensors,
+            "multi_read_inputs": self.multi_read_inputs,
+            "nonneg_symbols": self.nonneg_symbols,
+            "loop_upper_bounds": self.loop_upper_bounds,
             "tensor_buffers": self.tensor_buffers,
             "reduce_element_memo": (
                 self.reduce_element_memo

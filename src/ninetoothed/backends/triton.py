@@ -213,6 +213,8 @@ class TritonOptimizeSchedule(OptimizeSchedule):
 
                 return {"schedule": {"num_warps": (4, 8, 1), "num_stages": 1}}
             return {"schedule": {"num_warps": 4}}
+        if not analysis.get("loop_count"):
+            return {"schedule": {"num_warps": 4, "num_stages": 1}}
         return {"schedule": {"num_warps": 4}}
 
 

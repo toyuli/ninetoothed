@@ -3240,7 +3240,11 @@ def _tuned_runtime_launch(
                 if record_direct is not None:
                     record_direct(plan_key, args, kwargs, prepared)
 
-            remember_best_effort(identity, selection_key, selected, prepared)
+            rem = remember_best_effort(identity, selection_key, selected, prepared)
+            if rem is not None and not alias_signature:
+                _maybe_c_register_tuned_entry(
+                    (selection_key, selected, rem), args, kwargs
+                )
 
             return result
 
@@ -3288,7 +3292,11 @@ def _tuned_runtime_launch(
             kwargs,
         )
         record(selected)
-        remember_best_effort(identity, selection_key, selected, prepared)
+        rem = remember_best_effort(identity, selection_key, selected, prepared)
+        if rem is not None and not alias_signature:
+            _maybe_c_register_tuned_entry(
+                (selection_key, selected, rem), args, kwargs
+            )
 
         return result
 

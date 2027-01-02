@@ -149,9 +149,24 @@ def _probe_live_accelerator_platform() -> str | None:
                 or Path("/opt/maca").exists()
             ):
                 detected = "metax-c550"
-            elif "bi-v150" in dev_name or "bi_v150" in dev_name or ("iluvatar" in dev_name and "150" in dev_name):
+            elif (
+                "bi-v150" in dev_name
+                or "bi_v150" in dev_name
+                or "bi-v100" in dev_name
+                or "bi_v100" in dev_name
+                or "mr-v100" in dev_name
+                or "mr_v100" in dev_name
+                or (
+                    "iluvatar" in dev_name
+                    and ("100" in dev_name or "150" in dev_name)
+                )
+            ):
                 detected = "iluvatar-bi-v150"
-            elif "tg-v200" in dev_name or "tg_v200" in dev_name or "mr-v100" in dev_name:
+            elif (
+                "tg-v200" in dev_name
+                or "tg_v200" in dev_name
+                or ("iluvatar" in dev_name and "200" in dev_name)
+            ):
                 detected = "iluvatar-tg-v200"
             elif "bw1000" in dev_name or "hygon" in dev_name or "gfx936" in gcn_arch:
                 detected = "hygon-bw1000"
@@ -201,6 +216,11 @@ class Compiler:
         ):
             detected = _probe_live_accelerator_platform()
             if detected is not None:
+                if (
+                    detected == "ascend-910b2c"
+                    and resolve_target(request.backend) == Target.TRITON
+                ):
+                    detected = "ascend-910b3"
                 try:
                     resolve_compile_target(request.backend, platform=detected)
                 except Exception:  # noqa: BLE001

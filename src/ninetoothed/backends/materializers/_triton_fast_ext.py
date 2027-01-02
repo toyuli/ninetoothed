@@ -1243,7 +1243,7 @@ def try_register_c_fast_plan(
             if type(sample_t) is not torch.Tensor:
                 return False
             s_dev = sample_t.device
-            if s_dev.type == "cpu" or s_dev.index != exp_dev:
+            if s_dev.type != "cuda" or s_dev.index != exp_dev:
                 return False
             sh_t = tuple(sample_t.shape)
             st_t = tuple(sample_t.stride())

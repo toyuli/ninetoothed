@@ -1191,6 +1191,59 @@ def _simplify_unit_stride_expr(expr: str) -> str:
     )
 
 
+def _collect_multi_read_triton_inputs(
+    program: ssa.Program | None,
+    tensor_infos: Mapping[str, _TensorInfo],
+    outputs: tuple[str, ...],
+) -> frozenset[str]:
+    if program is None:
+        return frozenset()
+    output_set = set(outputs)
+    candidates = {
+        inp.name
+        for inp in program.inputs
+        if inp.name not in output_set
+        and inp.name in tensor_infos
+        and tensor_infos[inp.name].ndim > 0
+    }
+    if not candidates:
+        return frozenset()
+    counts: dict[str, int] = {}
+
+    def _visit_blocks(blocks: tuple[ssa.Block, ...]) -> bool:
+        for blk in blocks:
+            for op in blk.operations:
+                if op.opcode.startswith("mem.") and op.opcode != "mem.store":
+                    return False
+                if not (
+                    op.opcode.startswith(("dtype.", "shape."))
+                    or op.opcode in {"tensor.stride", "index.offset"}
+                ):
+                    read_opnds = (
+                        op.operands[:1] if op.opcode == "mem.store" else op.operands
+                    )
+                    for opnd in read_opnds:
+                        if opnd in candidates:
+                            counts[opnd] = counts.get(opnd, 0) + 1
+                if op.regions and not _visit_blocks(op.regions):
+                    return False
+        return True
+
+    if not _visit_blocks(program.blocks):
+        return frozenset()
+    return frozenset(name for name, cnt in counts.items() if cnt >= 2)
+
+
+def _regions_have_memory_write(regions: tuple[ssa.Block, ...]) -> bool:
+    for blk in regions:
+        for op in blk.operations:
+            if op.opcode.startswith("mem."):
+                return True
+            if op.regions and _regions_have_memory_write(op.regions):
+                return True
+    return False
+
+
 def _render_body(
     kernel: Kernel,
     target: _Target,
@@ -1334,6 +1387,14 @@ def _render_body(
         ),
         reduction_schedule=reduction_schedule,
         written_tensors=frozenset(outputs),
+        multi_read_inputs=(
+            _collect_multi_read_triton_inputs(kernel.ssa, tensor_infos, outputs)
+            if target.vector_value_semantics
+            and not target.c_style_syntax
+            and not block_program
+            and not vector_program
+            else frozenset()
+        ),
     )
 
     _prepare_scalar_carry_analysis(operations, ctx)
@@ -1692,6 +1753,38 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                 ctx.load_element_memo[load_key] = tmp_ld
                 return tmp_ld
             return loaded_expr
+        if (
+            ctx.target.vector_value_semantics
+            and not ctx.target.c_style_syntax
+            and not ctx.vector_program
+            and not ctx.block_program
+            and name in ctx.multi_read_inputs
+            and ctx.tensor_infos[name].ndim > 0
+            and ctx.temp_counter is not None
+        ):
+            load_key = (
+                "val",
+                name,
+                ctx.index_expr,
+                str(ctx.row_expr),
+                str(ctx.reduce_axis),
+                str(ctx.reduce_index),
+                str(ctx.mask_expr),
+            )
+            cached_load = ctx.load_element_memo.get(load_key)
+            if cached_load is not None:
+                return cached_load
+            loaded_expr = _tensor_value(name, ctx)
+            tmp_ld = _fresh_temp(ctx, f"nt_ld_{name}")
+            ctx.lines.append(
+                ctx.target.local_decl(
+                    ssa.Type(kind="scalar", dtype=None),
+                    tmp_ld,
+                    loaded_expr,
+                )
+            )
+            ctx.load_element_memo[load_key] = tmp_ld
+            return tmp_ld
         return _tensor_value(name, ctx)
 
     op = ctx.operations[name]
@@ -1786,7 +1879,7 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                     ctx.target.vector_value_semantics
                     and not ctx.target.c_style_syntax
                 ):
-                    mask = _simplify_vector_mask(mask)
+                    mask = _simplify_vector_mask(mask, ctx)
                 operand = ctx.target.where(mask, operand, identity)
 
             expr = ctx.target.vector_reduce(operator, operand, 0)
@@ -2357,6 +2450,31 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
             and ctx.reduction_lane in coords
         ):
             load_key = (name, tuple(coords))
+            cached_load = ctx.load_element_memo.get(load_key)
+            if cached_load is not None:
+                return cached_load
+            loaded_expr = _load_tensor_at(name, coords, ctx)
+            tmp_ld = _fresh_temp(ctx, f"nt_ld_{name}")
+            ctx.lines.append(
+                ctx.target.local_decl(
+                    ssa.Type(kind="scalar", dtype=None),
+                    tmp_ld,
+                    loaded_expr,
+                )
+            )
+            ctx.load_element_memo[load_key] = tmp_ld
+            return tmp_ld
+
+        if (
+            ctx.target.vector_value_semantics
+            and not ctx.target.c_style_syntax
+            and not ctx.vector_program
+            and not ctx.block_program
+            and name in ctx.multi_read_inputs
+            and ctx.tensor_infos[name].ndim > 0
+            and ctx.temp_counter is not None
+        ):
+            load_key = ("elem", name, tuple(coords), str(ctx.mask_expr))
             cached_load = ctx.load_element_memo.get(load_key)
             if cached_load is not None:
                 return cached_load
@@ -3853,6 +3971,8 @@ def _emit_reduce_element(
         local_suffix=_nested_local_suffix(ctx, local),
         reduce_element_memo=dict(ctx.reduce_element_memo),
         serial_loop_ancestors=(*ctx.serial_loop_ancestors, (loop_var, ctx)),
+        nonneg_symbols=ctx.nonneg_symbols | {loop_var},
+        loop_upper_bounds=(*ctx.loop_upper_bounds, (loop_var, upper)),
     )
 
     if axis is None:
@@ -3870,6 +3990,8 @@ def _emit_reduce_element(
     mask = _reduction_input_mask(operand, operand_coords, body)
 
     if mask is not None:
+        if body.target.vector_value_semantics and not body.target.c_style_syntax:
+            mask = _simplify_vector_mask(mask, body)
         term = ctx.target.where(mask, term, init)
 
     body_lines.append(
@@ -4432,6 +4554,8 @@ def _emit_reduce(local: str, op: ssa.Operation, ctx: _EmitContext) -> str:
         mask_expr=ctx.mask_expr if axis is not None else None,
         indent=ctx.indent + _indent_unit(ctx.target),
         local_suffix=_nested_local_suffix(ctx, local),
+        nonneg_symbols=ctx.nonneg_symbols | {loop_var},
+        loop_upper_bounds=(*ctx.loop_upper_bounds, (loop_var, upper)),
     )
     term = _emit_value(op.operands[0], inner)
     mask = _reduction_input_mask(
@@ -4439,6 +4563,8 @@ def _emit_reduce(local: str, op: ssa.Operation, ctx: _EmitContext) -> str:
     )
 
     if mask is not None:
+        if inner.target.vector_value_semantics and not inner.target.c_style_syntax:
+            mask = _simplify_vector_mask(mask, inner)
         term = ctx.target.where(mask, term, init)
 
     update = ctx.target.reduce_update_typed(operator, acc_expr, term, result_type.dtype)
@@ -4675,6 +4801,17 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
 
     ctx.lines.append(ctx.target.loop_header(loop_var, lower, upper, step))
     body_lines: list[str] = []
+    child_nonneg = ctx.nonneg_symbols
+    child_ub = list(ctx.loop_upper_bounds)
+    if (lower.isdigit() or lower in ctx.nonneg_symbols) and (
+        step.isdigit() and int(step) >= 1
+    ):
+        child_nonneg = ctx.nonneg_symbols | {loop_var}
+        if step == "1":
+            child_ub.append((loop_var, upper))
+            upper_op = ctx.operations.get(op.operands[1])
+            if upper_op is not None and upper_op.opcode == "shape.dim":
+                child_ub.append((loop_var, _operation_expr(upper_op, ctx)))
     body = ctx.child(
         lines=body_lines,
         memo=dict(ctx.memo),
@@ -4682,6 +4819,8 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         binding_coordinate_constraints=binding_coordinate_constraints,
         vector_bindings=frozenset(vector_bindings),
         local_suffix=_nested_local_suffix(ctx, local),
+        nonneg_symbols=child_nonneg,
+        loop_upper_bounds=tuple(child_ub),
     )
     region = op.regions[0]
     yields: tuple[str, ...] = ()
@@ -4733,6 +4872,8 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         )
 
     ctx.lines.extend(_indent_lines(body_lines, ctx.target))
+    if _regions_have_memory_write(op.regions):
+        ctx.load_element_memo.clear()
 
     if ctx.target.c_style_syntax:
         ctx.lines.append("}")
@@ -4788,6 +4929,8 @@ def _emit_if_regions(op, condition, ctx, emit_yields=None):
 
     if ctx.target.c_style_syntax:
         ctx.lines.append("}")
+    if _regions_have_memory_write(op.regions[:2]):
+        ctx.load_element_memo.clear()
 
 
 def _emit_scf_if_results(op: ssa.Operation, ctx: _EmitContext) -> None:
@@ -5606,7 +5749,7 @@ def _combined_mask(
         else " & ".join(f"({mask})" for mask in masks)
     )
     if target.vector_value_semantics and not target.c_style_syntax:
-        return _simplify_vector_mask(combined)
+        return _simplify_vector_mask(combined, ctx)
     return combined
 
 
@@ -5719,8 +5862,14 @@ def _is_vector_mask_tautology(clause: str) -> bool:
     return False
 
 
-def _simplify_vector_mask(mask_expr: str) -> str:
-    simplified = _simplify_python_mask_expr(mask_expr)
+def _simplify_vector_mask(
+    mask_expr: str, ctx: _EmitContext | None = None
+) -> str:
+    simplified = _simplify_python_mask_expr(
+        mask_expr,
+        nonneg_symbols=ctx.nonneg_symbols if ctx is not None else frozenset(),
+        upper_bounds=ctx.loop_upper_bounds if ctx is not None else (),
+    )
     if simplified is not None:
         return simplified
     clauses = _split_top_level_and(mask_expr)
@@ -5814,7 +5963,7 @@ def _materialize_bool_expr(
 
     if ctx.target.vector_value_semantics:
         if not ctx.target.c_style_syntax:
-            return _simplify_vector_mask(expr)
+            return _simplify_vector_mask(expr, ctx)
         return expr
 
     if len(expr) < threshold or _valid_symbol(expr):

@@ -406,7 +406,9 @@ def _mult_factors_equal_product(
 
 
 def _min_index_value(
-    node: ast.AST, extra_pos_dumps: frozenset[str] = frozenset()
+    node: ast.AST,
+    extra_pos_dumps: frozenset[str] = frozenset(),
+    nonneg_symbols: frozenset[str] = frozenset(),
 ) -> int | None:
     if not _is_pure_index_ast(node):
         return None
@@ -421,16 +423,19 @@ def _min_index_value(
             or _POS_SIZE_SYMBOL_RE.match(node.id) is not None
         ):
             return 1
-        if _NONNEG_SYMBOL_RE.match(node.id) is not None:
+        if (
+            (nonneg_symbols and node.id in nonneg_symbols)
+            or _NONNEG_SYMBOL_RE.match(node.id) is not None
+        ):
             return 0
         return None
     if _is_arange_call(node):
-        lo = _min_index_value(node.args[0], extra_pos_dumps)
-        hi = _min_index_value(node.args[1], extra_pos_dumps)
+        lo = _min_index_value(node.args[0], extra_pos_dumps, nonneg_symbols)
+        hi = _min_index_value(node.args[1], extra_pos_dumps, nonneg_symbols)
         return lo if (lo is not None and lo >= 0 and hi is not None) else None
     if isinstance(node, ast.Subscript) and _is_arange_call(node.value):
         if _extract_broadcast_slices(node.slice) is not None:
-            return _min_index_value(node.value, extra_pos_dumps)
+            return _min_index_value(node.value, extra_pos_dumps, nonneg_symbols)
         return None
     if isinstance(node, ast.Call):
         func = node.func
@@ -446,13 +451,13 @@ def _min_index_value(
         return None
     if isinstance(node, ast.UnaryOp):
         if isinstance(node.op, ast.UAdd):
-            return _min_index_value(node.operand, extra_pos_dumps)
+            return _min_index_value(node.operand, extra_pos_dumps, nonneg_symbols)
         if isinstance(node.op, ast.USub) and _is_int_const(node.operand):
             return -node.operand.value
         return None
     if isinstance(node, ast.BinOp):
-        la = _min_index_value(node.left, extra_pos_dumps)
-        ra = _min_index_value(node.right, extra_pos_dumps)
+        la = _min_index_value(node.left, extra_pos_dumps, nonneg_symbols)
+        ra = _min_index_value(node.right, extra_pos_dumps, nonneg_symbols)
         if isinstance(node.op, ast.Add):
             return (la + ra) if (la is not None and ra is not None) else None
         if isinstance(node.op, ast.Sub):
@@ -471,7 +476,9 @@ def _min_index_value(
             if ra is not None and ra >= 1:
                 b_dmp = ast.dump(node.right)
                 for num_cand in _extract_cdiv_numerator_nodes(node, b_dmp):
-                    cand_min = _min_index_value(num_cand, extra_pos_dumps)
+                    cand_min = _min_index_value(
+                        num_cand, extra_pos_dumps, nonneg_symbols
+                    )
                     if cand_min is not None and cand_min >= 1:
                         return 1
                 if _is_int_const(node.right) and la is not None:
@@ -487,25 +494,32 @@ def _min_index_value(
 
 
 def _is_pos_index_ast(
-    node: ast.AST, extra_pos_dumps: frozenset[str] = frozenset()
+    node: ast.AST,
+    extra_pos_dumps: frozenset[str] = frozenset(),
+    nonneg_symbols: frozenset[str] = frozenset(),
 ) -> bool:
-    lo = _min_index_value(node, extra_pos_dumps)
+    lo = _min_index_value(node, extra_pos_dumps, nonneg_symbols)
     return lo is not None and lo >= 1
 
 
 def _is_nonneg_index_ast(
-    node: ast.AST, extra_pos_dumps: frozenset[str] = frozenset()
+    node: ast.AST,
+    extra_pos_dumps: frozenset[str] = frozenset(),
+    nonneg_symbols: frozenset[str] = frozenset(),
 ) -> bool:
-    lo = _min_index_value(node, extra_pos_dumps)
+    lo = _min_index_value(node, extra_pos_dumps, nonneg_symbols)
     return lo is not None and lo >= 0
 
 
 def _is_strictly_less_than_divisor(
-    rem: ast.AST, div: ast.AST, extra_pos_dumps: frozenset[str] = frozenset()
+    rem: ast.AST,
+    div: ast.AST,
+    extra_pos_dumps: frozenset[str] = frozenset(),
+    nonneg_symbols: frozenset[str] = frozenset(),
 ) -> bool:
     if not (
-        _is_nonneg_index_ast(rem, extra_pos_dumps)
-        and _is_pos_index_ast(div, extra_pos_dumps)
+        _is_nonneg_index_ast(rem, extra_pos_dumps, nonneg_symbols)
+        and _is_pos_index_ast(div, extra_pos_dumps, nonneg_symbols)
     ):
         return False
     div_dmp = ast.dump(div)
@@ -532,8 +546,8 @@ def _is_strictly_less_than_divisor(
     if (
         isinstance(rem, ast.BinOp)
         and isinstance(rem.op, ast.Mod)
-        and _is_nonneg_index_ast(rem.left, extra_pos_dumps)
-        and _is_pos_index_ast(rem.right, extra_pos_dumps)
+        and _is_nonneg_index_ast(rem.left, extra_pos_dumps, nonneg_symbols)
+        and _is_pos_index_ast(rem.right, extra_pos_dumps, nonneg_symbols)
     ):
         if ast.dump(rem.right) == div_dmp:
             return True
@@ -547,23 +561,31 @@ def _is_strictly_less_than_divisor(
 
 
 def _match_quot_times_div_plus_rem(
-    expr: ast.AST, divisor: ast.AST
+    expr: ast.AST,
+    divisor: ast.AST,
+    nonneg_symbols: frozenset[str] = frozenset(),
 ) -> tuple[ast.AST, ast.AST] | None:
     div_dmp = ast.dump(divisor)
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
         for q_side, d_side in ((expr.left, expr.right), (expr.right, expr.left)):
-            if ast.dump(d_side) == div_dmp and _is_nonneg_index_ast(q_side):
+            if ast.dump(d_side) == div_dmp and _is_nonneg_index_ast(
+                q_side, nonneg_symbols=nonneg_symbols
+            ):
                 return q_side, ast.Constant(0)
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
         for prod_side, rem_side in ((expr.left, expr.right), (expr.right, expr.left)):
-            if not _is_strictly_less_than_divisor(rem_side, divisor):
+            if not _is_strictly_less_than_divisor(
+                rem_side, divisor, nonneg_symbols=nonneg_symbols
+            ):
                 continue
             if isinstance(prod_side, ast.BinOp) and isinstance(prod_side.op, ast.Mult):
                 for q_side, d_side in (
                     (prod_side.left, prod_side.right),
                     (prod_side.right, prod_side.left),
                 ):
-                    if ast.dump(d_side) == div_dmp and _is_nonneg_index_ast(q_side):
+                    if ast.dump(d_side) == div_dmp and _is_nonneg_index_ast(
+                        q_side, nonneg_symbols=nonneg_symbols
+                    ):
                         return q_side, rem_side
     return None
 
@@ -586,10 +608,33 @@ def _match_div_times_divisor(node: ast.AST) -> tuple[ast.AST, ast.AST] | None:
     return None
 
 
-def _simplify_index_ast(node: ast.AST) -> tuple[ast.AST, bool]:
+def _split_const_offset(node: ast.AST) -> tuple[ast.AST, int]:
+    if _is_int_const(node):
+        return ast.Constant(0), node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        if _is_int_const(node.right) and _is_pure_index_ast(node.left):
+            delta = (
+                node.right.value
+                if isinstance(node.op, ast.Add)
+                else -node.right.value
+            )
+            return node.left, delta
+        if (
+            isinstance(node.op, ast.Add)
+            and _is_int_const(node.left)
+            and _is_pure_index_ast(node.right)
+        ):
+            return node.right, node.left.value
+    return node, 0
+
+
+def _simplify_index_ast(
+    node: ast.AST,
+    nonneg_symbols: frozenset[str] = frozenset(),
+) -> tuple[ast.AST, bool]:
     changed = False
     if isinstance(node, ast.UnaryOp):
-        opnd, c = _simplify_index_ast(node.operand)
+        opnd, c = _simplify_index_ast(node.operand, nonneg_symbols)
         changed |= c
         if isinstance(node.op, ast.UAdd) and _is_pure_index_ast(opnd):
             return opnd, True
@@ -598,8 +643,8 @@ def _simplify_index_ast(node: ast.AST) -> tuple[ast.AST, bool]:
         return (ast.UnaryOp(op=node.op, operand=opnd) if c else node), changed
 
     if isinstance(node, ast.BinOp):
-        left, cl = _simplify_index_ast(node.left)
-        right, cr = _simplify_index_ast(node.right)
+        left, cl = _simplify_index_ast(node.left, nonneg_symbols)
+        right, cr = _simplify_index_ast(node.right, nonneg_symbols)
         changed |= cl or cr
         op = node.op
 
@@ -656,8 +701,10 @@ def _simplify_index_ast(node: ast.AST) -> tuple[ast.AST, bool]:
                     dm = _match_div_times_divisor(prod_side)
                     if (
                         dm is not None
-                        and _is_nonneg_index_ast(dm[0])
-                        and _is_pos_index_ast(dm[1])
+                        and _is_nonneg_index_ast(
+                            dm[0], nonneg_symbols=nonneg_symbols
+                        )
+                        and _is_pos_index_ast(dm[1], nonneg_symbols=nonneg_symbols)
                         and ast.dump(dm[0]) == ast.dump(mod_side.left)
                         and ast.dump(dm[1]) == ast.dump(mod_side.right)
                     ):
@@ -676,17 +723,19 @@ def _simplify_index_ast(node: ast.AST) -> tuple[ast.AST, bool]:
         elif isinstance(op, ast.FloorDiv):
             if _is_int_const(right) and right.value == 1 and _is_pure_index_ast(left):
                 return left, True
-            if _is_pos_index_ast(right):
-                qr = _match_quot_times_div_plus_rem(left, right)
+            if _is_pos_index_ast(right, nonneg_symbols=nonneg_symbols):
+                qr = _match_quot_times_div_plus_rem(left, right, nonneg_symbols)
                 if qr is not None:
                     return qr[0], True
-                if _is_strictly_less_than_divisor(left, right):
+                if _is_strictly_less_than_divisor(
+                    left, right, nonneg_symbols=nonneg_symbols
+                ):
                     return ast.Constant(0), True
             # (x % k) // m -> 0  when x >= 0 and 0 < k <= m
             if (
                 isinstance(left, ast.BinOp)
                 and isinstance(left.op, ast.Mod)
-                and _is_nonneg_index_ast(left.left)
+                and _is_nonneg_index_ast(left.left, nonneg_symbols=nonneg_symbols)
                 and _is_int_const(left.right)
                 and _is_int_const(right)
                 and 0 < left.right.value <= right.value
@@ -697,21 +746,23 @@ def _simplify_index_ast(node: ast.AST) -> tuple[ast.AST, bool]:
             if (
                 _is_int_const(right)
                 and right.value == 1
-                and _is_nonneg_index_ast(left)
+                and _is_nonneg_index_ast(left, nonneg_symbols=nonneg_symbols)
             ):
                 return ast.Constant(0), True
-            if _is_pos_index_ast(right):
-                qr = _match_quot_times_div_plus_rem(left, right)
+            if _is_pos_index_ast(right, nonneg_symbols=nonneg_symbols):
+                qr = _match_quot_times_div_plus_rem(left, right, nonneg_symbols)
                 if qr is not None:
                     return qr[1], True
-                if _is_strictly_less_than_divisor(left, right):
+                if _is_strictly_less_than_divisor(
+                    left, right, nonneg_symbols=nonneg_symbols
+                ):
                     return left, True
 
         return (ast.BinOp(left=left, op=op, right=right) if changed else node), changed
 
     if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
-        left, cl = _simplify_index_ast(node.left)
-        right, cr = _simplify_index_ast(node.comparators[0])
+        left, cl = _simplify_index_ast(node.left, nonneg_symbols)
+        right, cr = _simplify_index_ast(node.comparators[0], nonneg_symbols)
         if cl or cr:
             return ast.Compare(left=left, ops=node.ops, comparators=[right]), True
         return node, False
@@ -719,13 +770,17 @@ def _simplify_index_ast(node: ast.AST) -> tuple[ast.AST, bool]:
     return node, False
 
 
-def simplify_python_index_expr(expr: str) -> str:
+def simplify_python_index_expr(
+    expr: str,
+    *,
+    nonneg_symbols: frozenset[str] = frozenset(),
+) -> str:
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError:
         return expr
     orig_axes = _triton_shape_axes(tree.body)
-    new_body, changed = _simplify_index_ast(tree.body)
+    new_body, changed = _simplify_index_ast(tree.body, nonneg_symbols)
     if not changed:
         return expr
     if orig_axes is not None and _triton_shape_axes(new_body) != orig_axes:
@@ -740,7 +795,9 @@ def _flatten_bitand_ast(node: ast.AST) -> list[ast.AST]:
 
 
 def _is_mask_clause_tautology(
-    node: ast.AST, extra_pos_dumps: frozenset[str] = frozenset()
+    node: ast.AST,
+    extra_pos_dumps: frozenset[str] = frozenset(),
+    nonneg_symbols: frozenset[str] = frozenset(),
 ) -> bool:
     if isinstance(node, ast.Constant) and node.value is True:
         return True
@@ -769,25 +826,27 @@ def _is_mask_clause_tautology(
         if isinstance(op, ast.GtE):
             return lv >= rv
 
-    # nonneg >= 0  or  0 <= nonneg
-    if (
-        isinstance(op, ast.GtE)
-        and _is_int_const(rhs)
-        and rhs.value <= 0
-        and _is_nonneg_index_ast(lhs, extra_pos_dumps)
-    ):
-        return True
-    if (
-        isinstance(op, ast.LtE)
-        and _is_int_const(lhs)
-        and lhs.value <= 0
-        and _is_nonneg_index_ast(rhs, extra_pos_dumps)
-    ):
-        return True
+    # nonneg >= c  where _min_index_value(lhs) >= c  (includes nonneg >= 0)
+    if isinstance(op, ast.GtE) and _is_int_const(rhs):
+        lo = _min_index_value(lhs, extra_pos_dumps, nonneg_symbols)
+        if lo is not None and lo >= rhs.value:
+            return True
+    if isinstance(op, ast.LtE) and _is_int_const(lhs):
+        lo = _min_index_value(rhs, extra_pos_dumps, nonneg_symbols)
+        if lo is not None and lo >= lhs.value:
+            return True
+    if isinstance(op, ast.Gt) and _is_int_const(rhs):
+        lo = _min_index_value(lhs, extra_pos_dumps, nonneg_symbols)
+        if lo is not None and lo > rhs.value:
+            return True
+    if isinstance(op, ast.Lt) and _is_int_const(lhs):
+        lo = _min_index_value(rhs, extra_pos_dumps, nonneg_symbols)
+        if lo is not None and lo > lhs.value:
+            return True
 
     # tl.arange(0, N)[...] < N  or  (x % d) < m  where x >= 0, d >= 1
     if isinstance(op, ast.Lt) and _is_strictly_less_than_divisor(
-        lhs, rhs, extra_pos_dumps
+        lhs, rhs, extra_pos_dumps, nonneg_symbols
     ):
         return True
 
@@ -801,7 +860,10 @@ def _is_mask_clause_tautology(
         and lhs.right.value >= 1
         and rhs.value >= 1
         and _is_strictly_less_than_divisor(
-            lhs.left, ast.Constant(lhs.right.value * rhs.value), extra_pos_dumps
+            lhs.left,
+            ast.Constant(lhs.right.value * rhs.value),
+            extra_pos_dumps,
+            nonneg_symbols,
         )
     ):
         return True
@@ -813,10 +875,10 @@ def _is_mask_clause_tautology(
         and isinstance(lhs.op, ast.FloorDiv)
         and isinstance(lhs.left, ast.BinOp)
         and isinstance(lhs.left.op, ast.Mod)
-        and _is_nonneg_index_ast(lhs.left.left, extra_pos_dumps)
-        and _is_pos_index_ast(lhs.left.right, extra_pos_dumps)
-        and _is_pos_index_ast(lhs.right, extra_pos_dumps)
-        and _is_pos_index_ast(rhs, extra_pos_dumps)
+        and _is_nonneg_index_ast(lhs.left.left, extra_pos_dumps, nonneg_symbols)
+        and _is_pos_index_ast(lhs.left.right, extra_pos_dumps, nonneg_symbols)
+        and _is_pos_index_ast(lhs.right, extra_pos_dumps, nonneg_symbols)
+        and _is_pos_index_ast(rhs, extra_pos_dumps, nonneg_symbols)
         and _mult_factors_equal_product(lhs.left.right, lhs.right, rhs)
     ):
         return True
@@ -825,8 +887,8 @@ def _is_mask_clause_tautology(
         isinstance(op, ast.Lt)
         and isinstance(lhs, ast.BinOp)
         and isinstance(lhs.op, ast.Mod)
-        and _is_nonneg_index_ast(lhs.left, extra_pos_dumps)
-        and _is_pos_index_ast(lhs.right, extra_pos_dumps)
+        and _is_nonneg_index_ast(lhs.left, extra_pos_dumps, nonneg_symbols)
+        and _is_pos_index_ast(lhs.right, extra_pos_dumps, nonneg_symbols)
     ):
         if ast.dump(lhs.right) == ast.dump(rhs):
             return True
@@ -894,7 +956,12 @@ def _extract_cdiv_numerator(rhs: ast.AST, divisor_dump: str) -> list[str]:
     return [ast.dump(n) for n in _extract_cdiv_numerator_nodes(rhs, divisor_dump)]
 
 
-def simplify_python_mask_expr(mask_expr: str) -> str | None:
+def simplify_python_mask_expr(
+    mask_expr: str,
+    *,
+    nonneg_symbols: frozenset[str] = frozenset(),
+    upper_bounds: tuple[tuple[str, str], ...] = (),
+) -> str | None:
     try:
         tree = ast.parse(mask_expr, mode="eval")
     except SyntaxError:
@@ -902,7 +969,40 @@ def simplify_python_mask_expr(mask_expr: str) -> str | None:
 
     orig_axes = _triton_shape_axes(tree.body)
     raw_clauses = _flatten_bitand_ast(tree.body)
-    simp_clauses = [_simplify_index_ast(cl)[0] for cl in raw_clauses]
+    simp_clauses = [_simplify_index_ast(cl, nonneg_symbols)[0] for cl in raw_clauses]
+
+    # Parse outer loop upper-bound invariants `0 <= iv < bound`
+    seeded_upper_const: dict[str, int] = {}
+    seeded_upper_symbolic: set[tuple[str, str]] = set()
+    seeded_upper_nodes: dict[str, list[ast.AST]] = {}
+    seeded_diff_bounds: dict[tuple[str, str], int] = {}
+    for var_expr_str, bound_expr_str in upper_bounds:
+        try:
+            v_ast = _simplify_index_ast(
+                ast.parse(var_expr_str, mode="eval").body, nonneg_symbols
+            )[0]
+            b_ast = _simplify_index_ast(
+                ast.parse(bound_expr_str, mode="eval").body, nonneg_symbols
+            )[0]
+        except SyntaxError:
+            continue
+        if not (_is_pure_index_ast(v_ast) and _is_pure_index_ast(b_ast)):
+            continue
+        v_dmp = ast.dump(v_ast)
+        b_dmp = ast.dump(b_ast)
+        seeded_upper_symbolic.add((v_dmp, b_dmp))
+        seeded_upper_nodes.setdefault(v_dmp, []).append(b_ast)
+        if _is_int_const(b_ast) and b_ast.value >= 1:
+            prev_c = seeded_upper_const.get(v_dmp)
+            if prev_c is None or b_ast.value < prev_c:
+                seeded_upper_const[v_dmp] = b_ast.value
+        bv, cv = _split_const_offset(v_ast)
+        bb, cb = _split_const_offset(b_ast)
+        dk = (ast.dump(bv), ast.dump(bb))
+        dval = cb - cv
+        prev_d = seeded_diff_bounds.get(dk)
+        if prev_d is None or dval < prev_d:
+            seeded_diff_bounds[dk] = dval
 
     # Pre-scan strict upper bounds `(X < P)` where X >= 0 and all factors of P are >= 0:
     # on any lane where `X < P` holds, every non-negative factor of P is strictly >= 1.
@@ -913,10 +1013,12 @@ def simplify_python_mask_expr(mask_expr: str) -> str | None:
             and len(cl.ops) == 1
             and isinstance(cl.ops[0], ast.Lt)
             and len(cl.comparators) == 1
-            and _is_nonneg_index_ast(cl.left)
+            and _is_nonneg_index_ast(cl.left, nonneg_symbols=nonneg_symbols)
         ):
             factors = _flatten_mult_nodes(cl.comparators[0])
-            if factors and all(_is_nonneg_index_ast(f) for f in factors):
+            if factors and all(
+                _is_nonneg_index_ast(f, nonneg_symbols=nonneg_symbols) for f in factors
+            ):
                 for f in factors:
                     pos_factor_dumps.add(ast.dump(f))
     extra_pos = frozenset(pos_factor_dumps)
@@ -925,8 +1027,31 @@ def simplify_python_mask_expr(mask_expr: str) -> str | None:
     seen_dumps: set[str] = set()
 
     for simp in simp_clauses:
-        if _is_mask_clause_tautology(simp, extra_pos):
+        if _is_mask_clause_tautology(simp, extra_pos, nonneg_symbols):
             continue
+        if (
+            isinstance(simp, ast.Compare)
+            and len(simp.ops) == 1
+            and len(simp.comparators) == 1
+            and isinstance(simp.ops[0], (ast.Lt, ast.Gt))
+        ):
+            lt_lhs = simp.left if isinstance(simp.ops[0], ast.Lt) else simp.comparators[0]
+            lt_rhs = simp.comparators[0] if isinstance(simp.ops[0], ast.Lt) else simp.left
+            if _is_pure_index_ast(lt_lhs) and _is_pure_index_ast(lt_rhs):
+                l_dmp = ast.dump(lt_lhs)
+                if (l_dmp, ast.dump(lt_rhs)) in seeded_upper_symbolic:
+                    continue
+                if (
+                    _is_int_const(lt_rhs)
+                    and l_dmp in seeded_upper_const
+                    and seeded_upper_const[l_dmp] <= lt_rhs.value
+                ):
+                    continue
+                bx, cx = _split_const_offset(lt_lhs)
+                by, cy = _split_const_offset(lt_rhs)
+                dk = (ast.dump(bx), ast.dump(by))
+                if dk in seeded_diff_bounds and seeded_diff_bounds[dk] <= (cy - cx):
+                    continue
         dmp = ast.dump(simp)
         if dmp not in seen_dumps:
             seen_dumps.add(dmp)
@@ -935,17 +1060,81 @@ def simplify_python_mask_expr(mask_expr: str) -> str | None:
     if not kept:
         return mask_expr if orig_axes and len(orig_axes) >= 2 else "True"
 
+    # Z-exact linear offset dominance pruning across kept clauses:
+    # 1) Base + c >= k  <==>  Base >= k - c   (stronger max(k - c) implies weaker)
+    # 2) BaseX + cx < BaseY + cy  <==>  BaseX - BaseY < cy - cx  (tighter min(cy - cx) implies looser)
+    if len(kept) >= 2:
+        zero_dmp = ast.dump(ast.Constant(0))
+        best_lb: dict[str, tuple[int, int]] = {}
+        lb_of_idx: dict[int, str] = {}
+        best_diff: dict[tuple[str, str], tuple[int, int]] = {}
+        diff_of_idx: dict[int, tuple[str, str]] = {}
+
+        for idx, (_dmp, cl) in enumerate(kept):
+            if not (
+                isinstance(cl, ast.Compare)
+                and len(cl.ops) == 1
+                and len(cl.comparators) == 1
+            ):
+                continue
+            op0 = cl.ops[0]
+            lhs0 = cl.left
+            rhs0 = cl.comparators[0]
+            if isinstance(op0, ast.GtE) and _is_pure_index_ast(lhs0) and _is_int_const(rhs0):
+                b_node, c_off = _split_const_offset(lhs0)
+                b_dmp = ast.dump(b_node)
+                if b_dmp != zero_dmp:
+                    req = rhs0.value - c_off
+                    lb_of_idx[idx] = b_dmp
+                    prev_lb = best_lb.get(b_dmp)
+                    if prev_lb is None or req > prev_lb[0]:
+                        best_lb[b_dmp] = (req, idx)
+            elif isinstance(op0, ast.LtE) and _is_int_const(lhs0) and _is_pure_index_ast(rhs0):
+                b_node, c_off = _split_const_offset(rhs0)
+                b_dmp = ast.dump(b_node)
+                if b_dmp != zero_dmp:
+                    req = lhs0.value - c_off
+                    lb_of_idx[idx] = b_dmp
+                    prev_lb = best_lb.get(b_dmp)
+                    if prev_lb is None or req > prev_lb[0]:
+                        best_lb[b_dmp] = (req, idx)
+            elif isinstance(op0, (ast.Lt, ast.Gt)) and _is_pure_index_ast(lhs0) and _is_pure_index_ast(rhs0):
+                xl = lhs0 if isinstance(op0, ast.Lt) else rhs0
+                yr = rhs0 if isinstance(op0, ast.Lt) else lhs0
+                bx, cx = _split_const_offset(xl)
+                by, cy = _split_const_offset(yr)
+                pk = (ast.dump(bx), ast.dump(by))
+                dval = cy - cx
+                diff_of_idx[idx] = pk
+                prev_df = best_diff.get(pk)
+                if prev_df is None or dval < prev_df[0]:
+                    best_diff[pk] = (dval, idx)
+
+        if lb_of_idx or diff_of_idx:
+            kept = [
+                pair
+                for idx, pair in enumerate(kept)
+                if not (
+                    idx in lb_of_idx and best_lb[lb_of_idx[idx]][1] != idx
+                )
+                and not (
+                    idx in diff_of_idx and best_diff[diff_of_idx[idx]][1] != idx
+                )
+            ]
+
     # Record strict upper bounds `(X < M)` where X is proved non-negative
-    upper_bounds_const: dict[str, int] = {}
-    upper_bounds_symbolic: set[tuple[str, str]] = set()
-    upper_bounds_nodes: dict[str, list[ast.AST]] = {}
+    upper_bounds_const: dict[str, int] = dict(seeded_upper_const)
+    upper_bounds_symbolic: set[tuple[str, str]] = set(seeded_upper_symbolic)
+    upper_bounds_nodes: dict[str, list[ast.AST]] = {
+        k: list(v) for k, v in seeded_upper_nodes.items()
+    }
     for _dmp, cl in kept:
         if (
             isinstance(cl, ast.Compare)
             and len(cl.ops) == 1
             and isinstance(cl.ops[0], ast.Lt)
             and len(cl.comparators) == 1
-            and _is_nonneg_index_ast(cl.left, extra_pos)
+            and _is_nonneg_index_ast(cl.left, extra_pos, nonneg_symbols)
         ):
             x_dmp = ast.dump(cl.left)
             rhs = cl.comparators[0]
@@ -966,8 +1155,8 @@ def simplify_python_mask_expr(mask_expr: str) -> str | None:
                 and len(cl.comparators) == 1
                 and isinstance(cl.left, ast.BinOp)
                 and isinstance(cl.left.op, ast.FloorDiv)
-                and _is_nonneg_index_ast(cl.left.left, extra_pos)
-                and _is_pos_index_ast(cl.left.right, extra_pos)
+                and _is_nonneg_index_ast(cl.left.left, extra_pos, nonneg_symbols)
+                and _is_pos_index_ast(cl.left.right, extra_pos, nonneg_symbols)
             ):
                 x_dmp = ast.dump(cl.left.left)
                 b_node = cl.left.right
@@ -989,7 +1178,7 @@ def simplify_python_mask_expr(mask_expr: str) -> str | None:
                 ):
                     continue
                 # (X < P) & ((X // B) < A) where P == A * B and A, B >= 1 -> implied True
-                if _is_pos_index_ast(rhs, extra_pos) and any(
+                if _is_pos_index_ast(rhs, extra_pos, nonneg_symbols) and any(
                     _mult_factors_equal_product(p_bound, b_node, rhs)
                     for p_bound in upper_bounds_nodes.get(x_dmp, ())
                 ):
